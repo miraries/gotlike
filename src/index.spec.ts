@@ -21,6 +21,7 @@ import client, {
   type GotlikeUploadStream,
   type FormedOptions,
   type Got,
+  type ExtendOptions,
   type HandlerFunction,
   Gotlike,
   HTTPError,
@@ -1300,6 +1301,119 @@ test('handlers and hooks get a URL, and a hook rewriting it in place reaches the
     'http://localhost:3000/echo/items?a=1',
     'http://localhost:3000/echo/items?a=1&sig=abc',
   ]);
+});
+
+/*
+ * got's `prefixUrl` setter moves a url already resolved against the old prefix onto the new one,
+ * which is how a handler points a request at another base url (a per-user endpoint looked up
+ * from a cache). The url had been resolved before the handlers ran, so the write was read by
+ * nothing and the request went to the old host. One row per route that can write it, each with and
+ * without `searchParams`, since a second resolve laying the query back over is how a handler's url
+ * write was lost once before.
+ */
+test('a handler or hook changing prefixUrl moves the request, as got’s setter does', async () => {
+  const moveTo = (options: {prefixUrl?: string}) => {
+    options.prefixUrl = 'http://localhost:3000/echo/moved';
+  };
+
+  const routes: [string, ExtendOptions][] = [
+    ['handler', {handlers: [(options, next) => (moveTo(options), next(options))]}],
+    [
+      'async handler',
+      {
+        handlers: [
+          async (options, next) => {
+            await sleep(1);
+            moveTo(options);
+
+            return next(options);
+          },
+        ],
+      },
+    ],
+    ['beforeRequest hook', {hooks: {beforeRequest: [moveTo]}}],
+  ];
+
+  for (const [route, extension] of routes) {
+    const moving = client.extend({prefixUrl: 'http://localhost:3000/echo/', ...extension});
+
+    for (const searchParams of [undefined, {a: 1}]) {
+      const query = searchParams ? '?a=1' : '';
+      const response = await moving.get('items', {searchParams, responseType: 'json'});
+
+      assert.strictEqual((response.body as {url: string}).url, `/echo/moved/items${query}`, route);
+      assert.strictEqual(response.url, `http://localhost:3000/echo/moved/items${query}`, route);
+    }
+  }
+});
+
+test('a prefixUrl change leaves an absolute url and an unchanged prefix alone', async () => {
+  const seen: string[] = [];
+
+  const moving = client.extend({
+    prefixUrl: 'http://localhost:3000/echo/',
+    handlers: [
+      async (options, next) => {
+        options.prefixUrl = String(options.url).startsWith('http://localhost:3000/echo/same')
+          ? 'http://localhost:3000/echo'
+          : 'http://localhost:3000/echo/moved';
+        const response = await next(options);
+
+        seen.push(String(options.url));
+
+        return response;
+      },
+    ],
+  });
+
+  // An absolute url wins over any prefix here, so there is nothing to move off.
+  await moving.get('http://localhost:3000/headers');
+  // The same prefix, spelled without its trailing slash, is not a move.
+  await moving.get('same');
+
+  assert.deepStrictEqual(seen, ['http://localhost:3000/headers', 'http://localhost:3000/echo/same']);
+
+  // No prefix to move off, and a prefix cleared rather than moved: got leaves the url where it is for both.
+  const setPrefix = (prefixUrl: string) =>
+    client.extend({
+      handlers: [
+        (options, next) => {
+          options.prefixUrl = prefixUrl;
+
+          return next(options);
+        },
+      ],
+    });
+
+  const unprefixed = await setPrefix('http://localhost:3000/echo/moved').get('http://localhost:3000/echo/items', {
+    responseType: 'json',
+  });
+  const cleared = await setPrefix('')
+    .extend({prefixUrl: 'http://localhost:3000/echo'})
+    .get('items', {responseType: 'json'});
+
+  assert.strictEqual((unprefixed.body as {url: string}).url, '/echo/items');
+  assert.strictEqual((cleared.body as {url: string}).url, '/echo/items');
+});
+
+// A new base url on another origin is the move the cross-origin strip exists for.
+test('a hook moving prefixUrl to another origin drops the credentials', async () => {
+  const moving = client.extend({
+    prefixUrl: 'http://127.0.0.1:3000/',
+    headers: {authorization: 'Bearer secret'},
+    hooks: {
+      beforeRequest: [
+        (options) => {
+          options.prefixUrl = 'http://localhost:3000/';
+        },
+      ],
+    },
+  });
+
+  const response = await moving.get('headers', {responseType: 'json'});
+
+  assert.strictEqual((response.body as Record<string, string>).authorization, undefined);
+  assert.strictEqual(response.url, 'http://localhost:3000/headers');
 });
 
 // A url built by the caller is theirs: resolving it must hand hooks a fresh `URL`, not theirs.

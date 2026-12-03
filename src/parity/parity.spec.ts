@@ -430,6 +430,33 @@ parityTest('a beforeRequest url append accumulates across a retry when no search
   },
 });
 
+parityTest('a handler or beforeRequest hook changing prefixUrl moves the request onto it', {
+  claim: 'CLAUDE.md: got’s `prefixUrl` setter rebases a url already resolved against the old prefix.',
+  run: async (client, base) => {
+    const moveTo = (options: {prefixUrl?: string | URL}) => {
+      options.prefixUrl = `${base}/echo/moved`;
+    };
+
+    const routes = {
+      handler: {
+        handlers: [(options: {prefixUrl?: string}, next: (o: unknown) => unknown) => (moveTo(options), next(options))],
+      },
+      hook: {hooks: {beforeRequest: [moveTo]}},
+    };
+
+    const seen: Record<string, unknown> = {};
+
+    for (const [route, extension] of Object.entries(routes)) {
+      const scoped = client.extend({prefixUrl: `${base}/echo`, responseType: 'json', ...extension});
+      const response = await scoped.get('items', {searchParams: {a: 1}});
+
+      seen[route] = [(response.body as {path: string}).path, String(response.url).replace(base, '<base>')];
+    }
+
+    return seen;
+  },
+});
+
 /* ----------------------------------------------------------------------------- redirects */
 
 parityTest('a followed redirect reports the final url and reaches the destination', {

@@ -4,6 +4,13 @@ All notable changes to this project are documented here. This project adheres to
 [semantic versioning](https://semver.org/spec/v2.0.0.html); while the major version is `0`, a
 minor bump is where breaking changes land.
 
+## Unreleased
+
+### Fixed
+
+- **A handler or `beforeRequest` hook setting `options.prefixUrl` moves the request**, as got's `prefixUrl` setter
+  does. The url had already been resolved against the old prefix, so the request silently went to the old base url.
+
 ## 0.12.1 - 2026-12-03
 
 ### Changed

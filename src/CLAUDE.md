@@ -219,6 +219,16 @@ original url went out anyway. A url the hook leaves absolute is taken verbatim: 
 `searchParams` back over the top and wipe the query it had just built. A relative one is resolved again, so a
 hook can still rewrite the path under `prefixUrl`.
 
+**A handler or hook writing `options.prefixUrl` moves the request** (`rebasePrefix`). By then the url is already
+resolved and absolute, and an absolute url wins over any prefix, so the write was read by nothing and the request
+went to the old base url with no error - the main consumer's per-user endpoint, set from a handler, did
+exactly this. got's setter rebases a url already resolved against the old prefix onto the new one, and that is what
+both routes do now: `handle()` records the prefix it resolved against (`prefixForHandlers`, beside
+`resolvedForHandlers`), and the hook loop compares against the prefix it started with. Only when the url itself was
+left alone - a url the handler or hook rewrote wins, as above. On the hook route the rebased url is a rewrite like
+any other, so a new base url on another origin goes through the cross-origin strip. A url that does not start with
+the old prefix (an absolute one) is left where it was, where got throws. Pinned in the parity suite.
+
 **A hook writing `options.searchParams`, `options.username` or `options.password` is read back too.** Both the url
 and the Basic-auth header are derived *before* the hooks, and were only derived again when a hook rewrote
 `options.url` — so `options.searchParams = {sig}`, `options.searchParams.set('sig', …)` and `options.username = 'u'`

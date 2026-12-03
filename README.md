@@ -13,11 +13,12 @@ against itself, and CI fails on any result that isn't already listed with a reas
 
 | suite | passing | deliberately not supported | deliberate difference | not about the client | harness |
 | --- | --- | --- | --- | --- | --- |
-| got 16.2.0, against gotlike | **50.6%** (1047 of 2071) | 540 | 420 | 33 | 31 |
+| got 16.2.0, against gotlike | **50.8%** (1051 of 2069) | 540 | 412 | 33 | 31 |
 | nock 15.0.7, against `gotlike/nock` | **60.5%** (213 of 352) | 67 | 39 | 32 | 1 |
 
 gotlike covers the common cases rather than all of got, so these numbers are not a target of 100%. Every failure is
-labelled, and none is currently labelled as a bug or an undocumented gap. "Not about the client" is a test of got's own
+labelled. Two got tests are labelled as a bug, and they are the same one: a `beforeRequest` hook that moves a `stream()`
+upload to another origin still sends the body the caller writes into the stream. None is labelled as an undocumented gap. "Not about the client" is a test of got's own
 internals, or a nock test driving node's `http` module, which the shim never intercepts. "Harness" means the test
 adapter may be the cause rather than gotlike. A further 16 got files and 9 nock files don't run at all, for the same
 kinds of reason, and aren't counted above; nor are 6 got tests and 1 nock test skipped because they crash the runner.
@@ -441,7 +442,13 @@ const client = gotlike.extend({
 A `beforeRequest` hook may rewrite `options.url`, and the request goes to the url it left. An absolute one is
 used exactly as written, so a signed query survives; a relative one is resolved against `prefixUrl` again.
 A hook may equally write `options.searchParams` (assigned or changed in place) or `options.username`/`password`,
-as in got; an `authorization` header set explicitly still wins over credentials.
+as in got; an `authorization` header set explicitly still wins over credentials, and explicit `username`/`password`
+win over credentials in the url.
+
+A handler or a hook may also write `options.prefixUrl`, and the request moves onto it as got's setter moves it: the
+old prefix comes off the front of the resolved url and the new one goes on, so `searchParams` and the path survive.
+A url that does not start with the old prefix (an absolute one) stays where it was, where got throws. From a hook,
+a new base url on another origin drops the credentials and body as any other cross-origin rewrite does.
 
 To change the body from a hook, **write `options.body`**. `json` and `form` have already been serialised into it
 by the time hooks run, as they have in got, so assigning `options.json` there has no effect. `content-length` is

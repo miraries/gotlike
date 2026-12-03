@@ -1422,6 +1422,29 @@ function asUrl(url: string): URL | string {
   }
 }
 
+/**
+ * got's `prefixUrl` setter, for a url already resolved against the old prefix: the old prefix comes
+ * off the front and the new one goes on in its place. A handler or a `beforeRequest` hook pointing
+ * the request at another base url (a per-user endpoint, a regional host) writes
+ * `options.prefixUrl`, and got moves the request there; here the url had already been resolved and
+ * the write was read by nothing, so the request went to the old host, silently.
+ *
+ * Both prefixes are compared the way `String(asUrl(...))` prints them, since that is the form the
+ * resolved url is in. A url that does not start with the old prefix - an absolute one, which wins
+ * over any prefix here - is left as it is; got throws for it instead. An empty new prefix also
+ * changes nothing, as in got. Unlike got, a prefix carrying credentials is not rebased from on the
+ * hook route: the userinfo has already come off the url by then, so it no longer starts with it.
+ */
+function rebasePrefix(url: string, from: string | undefined, to: string | undefined): string {
+  if (!from || !to || from === to) {
+    return url;
+  }
+
+  const old = String(asUrl(from.endsWith('/') ? from : from + '/'));
+
+  return url.startsWith(old) ? String(asUrl(to.endsWith('/') ? to : to + '/')) + url.slice(old.length) : url;
+}
+
 /** Credentials carried in a url's authority, and the url with them removed. */
 type Userinfo = {
   url: string;
@@ -2066,6 +2089,9 @@ const skipAfterResponse = Symbol('gotlike.skipAfterResponse');
  */
 const resolvedForHandlers = Symbol('gotlike.resolvedForHandlers');
 
+/** The `prefixUrl` that url was resolved against, so `call()` can tell a handler changed it. */
+const prefixForHandlers = Symbol('gotlike.prefixForHandlers');
+
 /** The url first asked for, kept once a hook could change `options.url`. Carried the same way. */
 const requestedUrl = Symbol('gotlike.requestedUrl');
 
@@ -2073,6 +2099,7 @@ type RetryDepth = {
   [retryDepth]?: number;
   [skipAfterResponse]?: boolean;
   [resolvedForHandlers]?: string;
+  [prefixForHandlers]?: string;
   [requestedUrl]?: string;
 };
 
@@ -5791,6 +5818,7 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
       if (formed.handlers) {
         formed.url = asUrl(this.resolveUrl(formed));
         (formed as RetryDepth)[resolvedForHandlers] = String(formed.url);
+        (formed as RetryDepth)[prefixForHandlers] = formed.prefixUrl;
       }
     } catch (error) {
       return Promise.reject(error);
@@ -6061,12 +6089,28 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
          * url rewritten to an absolute one is taken as written, a relative one is resolved again.
          * A handler that only changed `searchParams` leaves the url equal and is re-resolved as
          * before. Cleared once read, so a retry spreading these options does not inherit it.
+         *
+         * A handler that changed `prefixUrl` and left the url alone is moving the request to
+         * another base url, so the resolved url is rebased onto it first (`rebasePrefix`), as got's
+         * setter does. Without this the write was read by nothing: the url was already absolute,
+         * and an absolute url wins over any prefix.
          */
+        const prefix = (options as RetryDepth)[prefixForHandlers];
+
         (options as RetryDepth)[resolvedForHandlers] = undefined;
+        (options as RetryDepth)[prefixForHandlers] = undefined;
 
         const current = String(options.url ?? '');
 
-        options.url = asUrl(current !== handed && absoluteUrl.test(current) ? current : this.resolveUrl(options));
+        if (current !== handed && absoluteUrl.test(current)) {
+          options.url = asUrl(current);
+        } else {
+          if (current === handed && options.prefixUrl !== prefix) {
+            options.url = rebasePrefix(current, prefix, options.prefixUrl);
+          }
+
+          options.url = asUrl(this.resolveUrl(options));
+        }
       }
 
       url = String(options.url);
@@ -6142,6 +6186,8 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
         // without touching `options.url` is still honoured - see `withQuery` and
         // `applyHookCredentials`.
         const credentialsBefore = {username: options.username, password: options.password};
+        // So a hook that only moves `prefixUrl` still moves the request - see `rebasePrefix`.
+        const prefixBefore = options.prefixUrl;
         // Taken before the hooks run because that is the only moment it exists - see
         // `crossOriginState`. One allocation, and only for a client that has hooks.
         const before = crossOriginState(options);
@@ -6183,7 +6229,14 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
          */
         // Compared by value: the url is a `URL`, and a hook may rewrite it in place
         // (`options.url.searchParams.set('sig', …)`) rather than assign a new one.
-        const rewritten = String(options.url ?? '');
+        let rewritten = String(options.url ?? '');
+
+        // A hook that left the url alone but changed `prefixUrl` rewrote the url the way got's
+        // setter does, and from here on it is treated as any other rewrite - the cross-origin
+        // strip below included, since that is exactly the move a new base url can make.
+        if (rewritten === url && options.prefixUrl !== prefixBefore) {
+          rewritten = rebasePrefix(url, prefixBefore, options.prefixUrl);
+        }
 
         if (rewritten !== url) {
           const next = String(asUrl(absoluteUrl.test(rewritten) ? rewritten : this.resolveUrl(options)));
