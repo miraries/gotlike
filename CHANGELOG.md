@@ -4,6 +4,14 @@ All notable changes to this project are documented here. This project adheres to
 [semantic versioning](https://semver.org/spec/v2.0.0.html); while the major version is `0`, a
 minor bump is where breaking changes land.
 
+## Unreleased
+
+### Fixed
+
+- **A `beforeRequest` hook moving a `stream()` upload to another origin no longer sends the caller's body there.** What
+  the caller writes into the stream is discarded and the request goes with the body the hook set, or none, as in got.
+  A body given in the options of such a call used to be dropped and then waited on forever.
+
 ## 0.12.2 - 2026-12-03
 
 ### Fixed

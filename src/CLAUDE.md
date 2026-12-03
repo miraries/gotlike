@@ -1173,6 +1173,15 @@ parsed body to hand a hook, and a streamed request cannot be replayed, so `retry
 nothing to re-send. got scopes `afterResponse` to its promise API for the same reason. Every other hook does fire
 for streams.
 
+**A hook that moves an upload to another origin leaves the caller's writes behind** (`crossedOrigin`, read by
+`callStream`). The writable half is the request body, so `stripCrossOrigin` clearing `options.body` never reached what
+the caller writes, and the payload went to whatever host the hook named. The request is now fed the hook's body (or
+none) through `feedPastCaller`, which writes through `Duplex.prototype`, and `discardWrites` makes the duplex's own
+`write`/`end` accept and drop, so a caller's `end()` or `pipeline()` still completes, as in got. Instance properties,
+like `holdFinishForHead`'s `emit`. It also ends a call whose options body the strip cleared, which used to wait forever
+for a write the caller had no reason to make. Found by got's suite once a hook's `prefixUrl` write started moving the
+request.
+
 **Two stream behaviours follow got's, both found by its own suite (`conformance/`).** A status `throwHttpErrors`
 refuses emits the `HTTPError` and **no `response` event** (`asStream`'s `statusRefused`, and the pipeline path only
 emits `response` for an accepted status); `stream.response` still resolves with the head. And an **upload's `finish`

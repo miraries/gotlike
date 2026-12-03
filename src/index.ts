@@ -2,7 +2,7 @@ import dns from 'node:dns';
 import {STATUS_CODES} from 'node:http';
 import type tls from 'node:tls';
 import zlib from 'node:zlib';
-import {Duplex, Readable} from 'node:stream';
+import {Duplex, Readable, Writable} from 'node:stream';
 import undici, {
   DecoratorHandler,
   Dispatcher,
@@ -331,6 +331,47 @@ function holdFinishForHead(duplex: Duplex, head: Promise<unknown>): void {
 
     return true;
   } as Duplex['emit'];
+}
+
+/**
+ * A writable that sends into an upload duplex through `Duplex.prototype`, past whatever
+ * `discardWrites` put on the instance. Only for a request a hook moved to another origin.
+ */
+function feedPastCaller(duplex: Duplex): Writable {
+  return new Writable({
+    write(chunk: unknown, encoding: BufferEncoding, callback: (error?: Error | null) => void) {
+      Duplex.prototype.write.call(duplex, chunk, encoding, callback);
+    },
+    final(callback: (error?: Error | null) => void) {
+      (Duplex.prototype.end as (this: Duplex) => Duplex).call(duplex);
+      callback();
+    },
+  });
+}
+
+/**
+ * Make the caller's `write`/`end` on an upload duplex accept and discard, as got does for a request a
+ * hook moved to another origin. Instance properties, so they shadow the prototype's for the caller
+ * and for anything piping in - `feedPastCaller` goes round them.
+ */
+function discardWrites(duplex: Duplex): void {
+  const done = (callback: unknown) => {
+    if (typeof callback === 'function') {
+      process.nextTick(callback as () => void);
+    }
+  };
+
+  duplex.write = ((_chunk: unknown, encoding?: unknown, callback?: unknown) => {
+    done(typeof encoding === 'function' ? encoding : callback);
+
+    return true;
+  }) as Duplex['write'];
+
+  duplex.end = ((chunk?: unknown, encoding?: unknown, callback?: unknown) => {
+    done([chunk, encoding, callback].find((argument) => typeof argument === 'function'));
+
+    return duplex;
+  }) as Duplex['end'];
 }
 
 /**
@@ -2092,6 +2133,12 @@ const resolvedForHandlers = Symbol('gotlike.resolvedForHandlers');
 /** The `prefixUrl` that url was resolved against, so `call()` can tell a handler changed it. */
 const prefixForHandlers = Symbol('gotlike.prefixForHandlers');
 
+/**
+ * Set when a `beforeRequest` hook moved the request to another origin, so `callStream` knows the body a
+ * caller writes into an upload stream was meant for the origin left behind. Carried the same way.
+ */
+const crossedOrigin = Symbol('gotlike.crossedOrigin');
+
 /** The url first asked for, kept once a hook could change `options.url`. Carried the same way. */
 const requestedUrl = Symbol('gotlike.requestedUrl');
 
@@ -2100,6 +2147,7 @@ type RetryDepth = {
   [skipAfterResponse]?: boolean;
   [resolvedForHandlers]?: string;
   [prefixForHandlers]?: string;
+  [crossedOrigin]?: boolean;
   [requestedUrl]?: string;
 };
 
@@ -6252,6 +6300,8 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
            */
           if (!sameOrigin(url, next)) {
             stripCrossOrigin(options, before, writes);
+            // The one body `stripCrossOrigin` cannot reach - see `callStream`.
+            (options as RetryDepth)[crossedOrigin] = true;
           }
 
           /*
@@ -7098,8 +7148,25 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
      * was going to call, on a call site that had already asked for the request to be sent as
      * it stood. `duplex.end()` with no argument is what that call means.
      */
-    if (options.body === null) {
-      duplex.end();
+    /*
+     * A hook that moved the request to another origin leaves the caller's writes behind, as got does.
+     * The writable half is the request body here, so `stripCrossOrigin` - which clears
+     * `options.body` - could not reach what the caller writes into it, and the payload meant for
+     * their own api went to whatever host the hook named. The request is sent with the body the hook
+     * left (a replacement it built for the new origin, or none), fed through `feed` rather than the
+     * duplex's own `write`/`end`, which then accept and discard whatever the caller sends, so their
+     * `end()` or `pipeline()` still completes. It also ends a request whose options body the strip
+     * cleared, which otherwise waited forever on a caller who had already handed over their body.
+     */
+    const moved = (options as RetryDepth)[crossedOrigin] === true;
+    const feed = moved ? feedPastCaller(duplex) : duplex;
+
+    if (moved) {
+      discardWrites(duplex);
+    }
+
+    if (options.body === null || (moved && options.body === undefined)) {
+      feed.end();
     } else if (options.body !== undefined) {
       /*
        * A stream body is piped in, not handed to `end()`. `RequestOptions.body` declares
@@ -7124,7 +7191,7 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
           duplex.destroy(source.errored);
         } else {
           source.once('error', (error: Error) => duplex.destroy(error));
-          source.pipe(duplex);
+          source.pipe(feed);
 
           // `pipe` does not pass a destroy back. A source wrapped here has no other owner to do it,
           // and a caller's own stream is the caller's.
@@ -7133,7 +7200,7 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
           }
         }
       } else {
-        duplex.end(options.body);
+        feed.end(options.body);
       }
     }
 

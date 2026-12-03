@@ -7,7 +7,7 @@ import zlib from 'node:zlib';
 import {clearInterval} from 'node:timers';
 import {getEventListeners, once} from 'node:events';
 import {setTimeout as sleep} from 'node:timers/promises';
-import {PassThrough, Readable, Writable} from 'node:stream';
+import {Duplex, PassThrough, Readable, Writable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {text} from 'node:stream/consumers';
 import {randomUUID} from 'node:crypto';
@@ -7825,6 +7825,71 @@ test('a cross-origin hook that deletes the body strips it the way an assignment 
   assert.strictEqual(sent[0], sent[1], 'delete and assignment disagree on a cross-origin move');
   // The body is gone either way, and the credentials the hook never touched did not travel.
   assert.deepStrictEqual(JSON.parse(sent[0]!), {body: '', contentType: 'application/json', authorization: null});
+});
+
+/*
+ * An upload stream's writable half *is* the request body, so clearing `options.body` could not
+ * reach what the caller writes into it: a hook moving the request to another origin sent the
+ * caller's payload there. got drops it and sends what the hook left, and the caller's own `end()`
+ * or `pipeline()` still completes. A body given in the options used to be cleared and then waited
+ * on forever, since the caller had nothing left to write. The same-origin row is the control.
+ */
+test('a hook moving an upload stream to another origin leaves the caller’s writes behind', async () => {
+  type Row = {
+    moveTo: string;
+    hookBody?: string;
+    options?: {body: string};
+    send: (stream: Duplex) => Promise<unknown>;
+    expected: string;
+  };
+
+  const written = (stream: Duplex) =>
+    new Promise<void>((resolve) => {
+      stream.end('caller-secret', () => resolve());
+    });
+
+  const rows: Record<string, Row> = {
+    'a write': {moveTo: 'http://localhost:3000/echo', send: written, expected: ''},
+    'a write, with a body the hook built': {
+      moveTo: 'http://localhost:3000/echo',
+      hookBody: 'for-the-new-origin',
+      send: written,
+      expected: 'for-the-new-origin',
+    },
+    'a pipeline': {
+      moveTo: 'http://localhost:3000/echo',
+      send: (stream) => pipeline(Readable.from(['caller-secret']), stream),
+      expected: '',
+    },
+    'a body in the options': {
+      moveTo: 'http://localhost:3000/echo',
+      options: {body: 'caller-secret'},
+      send: async () => undefined,
+      expected: '',
+    },
+    'a write to the same origin': {moveTo: 'http://127.0.0.1:3000/echo/same', send: written, expected: 'caller-secret'},
+  };
+
+  for (const [name, row] of Object.entries(rows)) {
+    const moving = client.extend({
+      hooks: {
+        beforeRequest: [
+          (options) => {
+            options.url = row.moveTo;
+
+            if (row.hookBody !== undefined) {
+              options.body = row.hookBody;
+            }
+          },
+        ],
+      },
+    });
+
+    const stream = await moving.stream.post('http://127.0.0.1:3000/echo', row.options);
+    const [echoed] = await Promise.all([text(stream), row.send(stream)]);
+
+    assert.strictEqual((JSON.parse(echoed) as {body: string}).body, row.expected, name);
+  }
 });
 
 // A default port written out is the same origin, which is why the comparison falls back to
