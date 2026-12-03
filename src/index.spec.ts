@@ -1836,7 +1836,11 @@ test('retryCount counts an afterResponse retry, and the retrying hook ends the c
     responseType: 'json',
     throwHttpErrors: false,
     hooks: {
-      beforeRequest: [() => void dispatches++],
+      beforeRequest: [
+        () => {
+          dispatches++;
+        },
+      ],
       afterResponse: [
         (_response, retry) => retry({headers: {'x-first': '1'}, prefixUrl: undefined}),
         (response) => {
@@ -7623,7 +7627,12 @@ test('the beforeRequest hook bookkeeping is off the options again by the time th
  */
 test('a beforeRequest hook that deletes options.body sends no body', async () => {
   const removals: [string, (options: RequestOptions) => void][] = [
-    ['delete', (options) => void delete options.body],
+    [
+      'delete',
+      (options) => {
+        delete options.body;
+      },
+    ],
     [
       'assign undefined',
       (options) => {
@@ -7656,7 +7665,12 @@ test('a beforeRequest hook that deletes options.body sends no body', async () =>
  */
 test('a cross-origin hook that deletes the body strips it the way an assignment does', async () => {
   const removals: [string, (options: RequestOptions) => void][] = [
-    ['delete', (options) => void delete options.body],
+    [
+      'delete',
+      (options) => {
+        delete options.body;
+      },
+    ],
     [
       'assign undefined',
       (options) => {
@@ -9486,7 +9500,7 @@ function circular(): unknown {
  *
  * `npm test` runs through node's type stripping, which erases types without checking them -
  * so these are enforced by `npm run typecheck`, which includes the spec files. The function
- * is never invoked; referencing it is enough to have `tsc` check the body.
+ * is never invoked: `tsc` checks its body all the same.
  */
 type Exact<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
 
@@ -9499,6 +9513,7 @@ interface FormShape {
   a: string;
 }
 
+// oxlint-disable-next-line no-unused-vars -- never called, only typechecked
 async function typeAssertions() {
   type Thing = {id: number};
 
@@ -9547,7 +9562,7 @@ async function typeAssertions() {
 
   // Code annotated with got's `Options` type names what a handler is handed.
   const annotatedHandler: HandlerFunction = (options: Options, next) => next(options);
-  void annotatedHandler;
+  expectType<HandlerFunction>()(annotatedHandler);
 
   // A `Got`-typed field takes any callable client, whatever its `responseType` - the main consumer
   // types its provider clients that way. CLAUDE.md claimed this held and nothing checked it: a
@@ -9629,8 +9644,6 @@ async function typeAssertions() {
   expectType<Buffer>()(await client('u').buffer());
   expectType<unknown>()(await jsonClient.get('u').json());
 }
-
-void typeAssertions;
 
 /**
  * got's `init` hook: it sees the options a call was handed before they are validated, which is

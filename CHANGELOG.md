@@ -4,6 +4,14 @@ All notable changes to this project are documented here. This project adheres to
 [semantic versioning](https://semver.org/spec/v2.0.0.html); while the major version is `0`, a
 minor bump is where breaking changes land.
 
+## Unreleased
+
+### Changed
+
+- **`undici` 8.12.3 → 8.14.0.** 8.12.4 is a security release; among its fixes, the redirect interceptor now strips
+  credentials on a cross-origin redirect when headers are given as `[name, value]` pairs.
+- The nock conformance suite targets nock 15.0.7.
+
 ## 0.12.0 - 2026-11-01
 
 ### Fixed

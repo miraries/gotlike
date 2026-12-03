@@ -8,7 +8,7 @@ dependencies installed there.
 ```bash
 cd conformance
 npm run got       # build gotlike, run got@v16.2.0's suite, compare with got/expectations.json
-npm run nock      # the same for nock@v15.0.5's tests/got
+npm run nock      # the same for nock@v15.0.7's tests/got
 node run.ts got headers.ts hooks.ts   # only these upstream files
 node run.ts got --update              # rewrite expectations: drop what passes now, add new failures as `untriaged`
 ```

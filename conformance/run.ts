@@ -267,7 +267,7 @@ const gotSuite: Suite = {
 const nockSuite: Suite = {
   name: 'nock',
   repo: 'https://github.com/nock/nock.git',
-  ref: 'v15.0.5',
+  ref: 'v15.0.7',
   // Only `tests/got`: the rest of nock's suite drives node's `http` module, which the shim cannot
   // intercept by design (it replaces undici's global dispatcher).
   listFiles: (clone) =>

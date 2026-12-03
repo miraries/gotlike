@@ -14,7 +14,7 @@ against itself, and CI fails on any result that isn't already listed with a reas
 | suite | passing | deliberately not supported | deliberate difference | not about the client | harness |
 | --- | --- | --- | --- | --- | --- |
 | got 16.2.0, against gotlike | **50.6%** (1047 of 2071) | 540 | 420 | 33 | 31 |
-| nock 15.0.5, against `gotlike/nock` | **60.5%** (213 of 352) | 67 | 39 | 32 | 1 |
+| nock 15.0.7, against `gotlike/nock` | **60.5%** (213 of 352) | 67 | 39 | 32 | 1 |
 
 gotlike covers the common cases rather than all of got, so these numbers are not a target of 100%. Every failure is
 labelled, and none is currently labelled as a bug or an undocumented gap. "Not about the client" is a test of got's own
