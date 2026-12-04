@@ -4,6 +4,42 @@ All notable changes to this project are documented here. This project adheres to
 [semantic versioning](https://semver.org/spec/v2.0.0.html); while the major version is `0`, a
 minor bump is where breaking changes land.
 
+## Unreleased
+
+### Breaking
+
+- **Only one of `json`, `form` and `body` can be set.** Two is a `ValidationError`, on a request, a client,
+  `extend()` and `retryWithMergedOptions`, as got refuses them. The second one used to be dropped without a word:
+  `json` won over `form`, and `form` over `body`. `body: null` counts as no body. An `extend()` naming a body
+  replaces the parent's, so `extend({json}).extend({body})` still builds, as in got.
+- **A `beforeRequest` hook assigning `options.json` or `options.form` is a `ValidationError`** when the request has
+  a body, as got's setters refuse it. Both had already been serialised into `options.body`, so the assignment was
+  silently not sent; write `options.body` instead. On a request without a body the assignment is still ignored, as
+  in got.
+
+Under `validate: false` neither check runs, and the old behaviour stands.
+
+### Fixed
+
+- **A retry spreading the request's own options with a new body sends that body, labelled for it.**
+  `retryWithMergedOptions({...response.request.options, body})` after a `json` request carried the first attempt's
+  `json` along, which outranks `body`, so the old json went out again; a new `form` was lost the same way. A `json`,
+  `form` or `body` identical to the first attempt's now counts as not passed when it comes with another body, as an
+  inherited `hooks` or `retry` already did. A `json` object named on its own is still serialised again, so a payload
+  changed in place goes out changed.
+- **A retry handing back the request's own header object no longer counts those headers as its own.** The spread
+  above carries the first attempt's headers, so its `content-type` went out with the new body (a form labelled
+  `application/json`), and a spread to another origin took the `authorization`, `cookie` and other credentials, the
+  body and its `content-type` with it. They are dropped now, as got drops them. What the hook writes into that object
+  still counts, as in got: an `authorization` other than the Basic one derived from the credentials (a Digest answer
+  is no longer replaced with Basic auth), and a `content-type` other than the one derived for the old body. New
+  credentials set on the handed-back options are used, also across origins. A header object of the hook's own is
+  unaffected.
+
+Per-request cost, measured in separate interleaved processes against a null dispatcher (medians of 8): `formOptions`,
+where the one-body check runs, at 139.0ns against 137.4ns before, and a whole POST through a client with a
+`beforeRequest` hook at 5584ns against 5586ns, within noise.
+
 ## 0.12.3 - 2026-12-03
 
 ### Fixed

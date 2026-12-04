@@ -1873,6 +1873,351 @@ test('an afterResponse retry may hand back the request’s own options', async (
   );
 });
 
+/*
+ * The formed options of a json request carry its serialised `body` beside the `json` (got clears
+ * the source, this keeps it), so handing them back names two bodies - which must not be refused,
+ * since it is got's documented pattern. And a spread with a new body has to send that body: the
+ * inherited `json` outranked it in `call()`, and the first attempt's json went out a second time.
+ * The spread carries the first attempt's header object too, whose `content-type` described the
+ * old body - inherited, not set by the hook, so it goes with it. Measured against got 16: the new
+ * body, `application/x-www-form-urlencoded` for a form and no `content-type` for a raw body.
+ */
+test('an afterResponse retry may hand back a json request’s own options, with or without a new body', async () => {
+  const retried = (change: (options: FormedOptions) => Parameters<RetryWithMergedOptions>[0]) =>
+    createClient({
+      responseType: 'json',
+      hooks: {
+        afterResponse: [
+          (response, retryWithMergedOptions) => {
+            if (response.request.options.headers['x-retried'] !== undefined) {
+              return response;
+            }
+
+            response.request.options.headers['x-retried'] = '1';
+
+            return retryWithMergedOptions(change(response.request.options));
+          },
+        ],
+      },
+    }).post<Echo>('http://localhost:3000/echo', {json: {first: true}});
+
+  const outcomes = await Promise.all(
+    [
+      retried((options) => options),
+      retried((options) => ({...options})),
+      retried((options) => ({...options, body: 'replaced'})),
+      retried((options) => ({...options, json: {second: true}})),
+      retried((options) => ({...options, form: {q: 'x'}})),
+      // A header object of the hook's own does name its headers.
+      retried((options) => ({...options, headers: {'x-retried': '1', 'content-type': 'text/plain'}, body: 'mine'})),
+    ].map(async (response) => {
+      const {body} = await response;
+
+      return [body.body, body.headers['content-type'], body.headers['x-retried']];
+    }),
+  );
+
+  assert.deepStrictEqual(outcomes, [
+    ['{"first":true}', 'application/json', '1'],
+    ['{"first":true}', 'application/json', '1'],
+    ['replaced', undefined, '1'],
+    ['{"second":true}', 'application/json', '1'],
+    ['q=x', 'application/x-www-form-urlencoded', '1'],
+    ['mine', 'text/plain', '1'],
+  ]);
+});
+
+/*
+ * The request's own header object names nothing on its own, but what a hook writes into it before
+ * handing it back is still the hook's. An `authorization` answering a Digest challenge has to
+ * survive the identical `username`/`password` the spread carries (read as new credentials, they
+ * derived Basic auth back over it), and a `content-type` the hook wrote for its new body has to
+ * stay (only the one derived for the old body goes). Measured against got 16, which sends both.
+ */
+test('an afterResponse retry keeps what the hook wrote into the request’s own headers', async () => {
+  const retried = (change: (options: FormedOptions) => Parameters<RetryWithMergedOptions>[0]) =>
+    createClient({
+      responseType: 'json',
+      hooks: {
+        afterResponse: [
+          (response, retryWithMergedOptions) => {
+            if (response.request.options.headers['x-retried'] !== undefined) {
+              return response;
+            }
+
+            response.request.options.headers['x-retried'] = '1';
+
+            return retryWithMergedOptions(change(response.request.options));
+          },
+        ],
+      },
+    }).post<Echo>('http://localhost:3000/echo', {username: 'u', password: 'p', json: {a: 1}});
+
+  const digest = await retried((options) => {
+    options.headers['authorization'] = 'Digest abc';
+
+    return {...options};
+  });
+  const rotated = await retried((options) => ({...options, username: 'u2', password: 'p2'}));
+  const xml = await retried((options) => {
+    options.headers['content-type'] = 'text/xml';
+
+    return {...options, body: '<x/>'};
+  });
+
+  assert.strictEqual(digest.body.headers['authorization'], 'Digest abc');
+  assert.strictEqual(rotated.body.headers['authorization'], 'Basic ' + Buffer.from('u2:p2').toString('base64'));
+  assert.deepStrictEqual([xml.body.body, xml.body.headers['content-type']], ['<x/>', 'text/xml']);
+});
+
+/*
+ * ...but naming the *same* json object on its own still re-serialises it, and still drops an
+ * explicit `content-length` that described the old bytes. A token refresh that changes the payload
+ * in place and hands it back is exactly that; dropping the identical `json` as inherited left the
+ * stale length standing, and undici refused the longer body (`UND_ERR_REQ_CONTENT_LENGTH_MISMATCH`).
+ */
+test('an afterResponse retry naming the same json object re-serialises it, content-length and all', async () => {
+  const payload = {token: 'old'};
+  const response = await createClient({
+    responseType: 'json',
+    hooks: {
+      afterResponse: [
+        (response_, retryWithMergedOptions) => {
+          if (payload.token !== 'old') {
+            return response_;
+          }
+
+          payload.token = 'a-much-longer-refreshed-token';
+
+          return retryWithMergedOptions({json: payload});
+        },
+      ],
+    },
+  }).post<Echo>('http://localhost:3000/echo', {json: payload, headers: {'content-length': '15'}});
+
+  assert.strictEqual(response.body.body, '{"token":"a-much-longer-refreshed-token"}');
+});
+
+/*
+ * A spread retry to another origin takes nothing of the first attempt's with it: not its body,
+ * not the `content-type` that described it, and not its `authorization`. The spread's header object
+ * is the first attempt's, so every header in it used to count as one the hook set - the credentials
+ * went to the new origin, and a body-less request still claimed to carry json. got 16 drops all three.
+ */
+test('an afterResponse retry spreading the request’s own options to another origin leaves its body and credentials', async () => {
+  const response = await createClient({
+    responseType: 'json',
+    hooks: {
+      afterResponse: [
+        (response_, retryWithMergedOptions) =>
+          response_.url.startsWith('http://localhost:3000/')
+            ? retryWithMergedOptions({...response_.request.options, url: 'http://127.0.0.1:3000/echo'})
+            : response_,
+      ],
+    },
+  }).post<Echo>('http://localhost:3000/echo', {json: {a: 1}, headers: {authorization: 'secret'}});
+
+  assert.strictEqual(response.url, 'http://127.0.0.1:3000/echo');
+  assert.deepStrictEqual(
+    [response.body.body, response.body.headers['content-type'], response.body.headers['authorization']],
+    ['', undefined, undefined],
+  );
+});
+
+/*
+ * One body per request. `call()` resolves `json` -> `form` -> `body`, so a second one used to be
+ * dropped without a word. got refuses every pair, per request and on `extend()` (measured against
+ * got 16); so does this, on every route that takes options.
+ */
+test('only one of json, form and body can be set', async () => {
+  const pairs: RequestOptions[] = [
+    {json: {a: 1}, body: 'b'},
+    {json: {a: 1}, form: {b: '2'}},
+    {form: {a: '1'}, body: 'b'},
+  ];
+  const refused = {name: 'ValidationError', message: /^Only one of `json`, `form` and `body` can be set, got `/};
+
+  for (const pair of pairs) {
+    await assert.rejects(client.post('http://localhost:3000/echo', pair), refused);
+    assert.throws(() => createClient(pair), refused);
+    assert.throws(() => new Gotlike(pair), refused);
+    assert.throws(() => client.extend(pair), refused);
+    await assert.rejects(
+      client
+        .extend({
+          hooks: {
+            afterResponse: [
+              (response, retryWithMergedOptions) =>
+                response.request.options.headers['x-retried'] === undefined
+                  ? retryWithMergedOptions({...pair, headers: {'x-retried': '1'}})
+                  : response,
+            ],
+          },
+        })
+        .post('http://localhost:3000/echo'),
+      refused,
+    );
+  }
+
+  await assert.rejects(client.post('http://localhost:3000/echo', {json: {a: 1}, body: 'b'}), {
+    message: 'Only one of `json`, `form` and `body` can be set, got `json` and `body`',
+  });
+
+  // A key present with the value `undefined` names nothing, and `body: null` is sent as no body.
+  const response = await client.post<Echo>('http://localhost:3000/echo', {
+    responseType: 'json',
+    json: undefined,
+    body: 'b',
+  });
+  const nullBody = await client.post<Echo>('http://localhost:3000/echo', {
+    responseType: 'json',
+    json: {a: 1},
+    body: null,
+  });
+
+  assert.strictEqual(response.body.body, 'b');
+  assert.strictEqual(nullBody.body.body, '{"a":1}');
+
+  // An extension's body replaces the parent's rather than joining it, as got accepts the chain (it
+  // keeps no body on a client at all). Neither is ever sent.
+  const extended = client.extend({json: {a: 1}}).extend({body: 'b'});
+
+  assert.strictEqual(extended.baseOptions.json, undefined);
+
+  const unsent = await extended.post<Echo>('http://localhost:3000/echo', {responseType: 'json'});
+
+  assert.strictEqual(unsent.body.body, '');
+});
+
+/*
+ * `json`/`form` are serialised into `options.body` before the `beforeRequest` hooks run, so a hook
+ * assigning either was writing to something already consumed: the original body went out and
+ * nothing said so. got throws on that write when there is a body for it to collide with, and lets
+ * it stand - sending no body - when there is none (both measured against got 16). Both halves, as
+ * got. Writing `options.body` is the way to change it, and stays one.
+ */
+test('a beforeRequest hook assigning options.json or options.form is refused when the request has a body', async () => {
+  const rows: [string, RequestOptions, (options: FormedOptions) => void, string][] = [
+    [
+      'json, hook sets json',
+      {json: {a: 1}},
+      (options) => {
+        options.json = {b: 2};
+      },
+      'refused: json',
+    ],
+    [
+      'json, hook sets form',
+      {json: {a: 1}},
+      (options) => {
+        options.form = {b: '2'};
+      },
+      'refused: form',
+    ],
+    [
+      'form, hook sets json',
+      {form: {a: '1'}},
+      (options) => {
+        options.json = {b: 2};
+      },
+      'refused: json',
+    ],
+    [
+      'body, hook sets json',
+      {body: 'raw'},
+      (options) => {
+        options.json = {b: 2};
+      },
+      'refused: json',
+    ],
+    [
+      // Named by what the hook set, not by what it cleared.
+      'json, hook swaps json for form',
+      {json: {a: 1}},
+      (options) => {
+        options.json = undefined;
+        options.form = {b: '2'};
+      },
+      'refused: form',
+    ],
+    [
+      'json, hook clears json',
+      {json: {a: 1}},
+      (options) => {
+        options.json = undefined;
+      },
+      '{"a":1}',
+    ],
+    [
+      'json, hook re-assigns the same json',
+      {json: {a: 1}},
+      (options) => {
+        // oxlint-disable-next-line no-self-assign
+        options.json = options.json;
+      },
+      '{"a":1}',
+    ],
+    [
+      'no body, hook sets json',
+      {},
+      (options) => {
+        options.json = {b: 2};
+      },
+      '',
+    ],
+    [
+      'json, hook writes body',
+      {json: {a: 1}},
+      (options) => {
+        options.body = 'rewritten';
+      },
+      'rewritten',
+    ],
+  ];
+
+  const outcomes: string[] = [];
+
+  for (const [label, requestOptions, hook] of rows) {
+    try {
+      const response = await createClient({responseType: 'json', hooks: {beforeRequest: [hook]}}).post<Echo>(
+        'http://localhost:3000/echo',
+        requestOptions,
+      );
+
+      outcomes.push(response.body.body);
+    } catch (error) {
+      const match = /^A `beforeRequest` hook set `options\.(json|form)`, .* Write `options\.body` instead\.$/.exec(
+        (error as Error).message,
+      );
+
+      outcomes.push(
+        error instanceof ValidationError && match ? `refused: ${match[1]}` : `${label}: ${(error as Error).message}`,
+      );
+    }
+  }
+
+  assert.deepStrictEqual(
+    outcomes,
+    rows.map((row) => row[3]),
+  );
+
+  // `validate: false` skips it, like every other check on what the caller wrote: the write is
+  // ignored, as it always was.
+  const unvalidated = await createClient({
+    validate: false,
+    responseType: 'json',
+    hooks: {
+      beforeRequest: [
+        (options) => {
+          options.json = {b: 2};
+        },
+      ],
+    },
+  }).post<Echo>('http://localhost:3000/echo', {json: {a: 1}});
+
+  assert.strictEqual(unvalidated.body.body, '{"a":1}');
+});
+
 test('an afterResponse retry’s own throwHttpErrors and url settle the outcome, not the original request’s', async () => {
   const extClient = client.extend({
     responseType: 'json',
@@ -3773,7 +4118,7 @@ test('form sends null as an empty value and drops undefined', async () => {
   assert.strictEqual(nullish.body.body, 'keep=yes&blank=');
 });
 
-test('form does not override an explicit content-type, and json wins over form', async () => {
+test('form does not override an explicit content-type, and json wins over form when unvalidated', async () => {
   const explicit = await client.post<Echo>('http://localhost:3000/echo', {
     responseType: 'json',
     form: {a: '1'},
@@ -3782,7 +4127,8 @@ test('form does not override an explicit content-type, and json wins over form',
 
   assert.strictEqual(explicit.body.headers['content-type'], 'application/x-www-form-urlencoded; charset=utf-8');
 
-  const both = await client.post<Echo>('http://localhost:3000/echo', {
+  // Validated, the pair is refused - see 'only one of json, form and body can be set'.
+  const both = await createClient({validate: false}).post<Echo>('http://localhost:3000/echo', {
     responseType: 'json',
     json: {a: 1},
     form: {b: '2'},
@@ -9641,6 +9987,18 @@ test('every failure path reports a RequestError or a ValidationError, never a ra
                 : response,
           ],
         }).get('http://localhost:3000/json'),
+    ],
+    ['two bodies on the call', () => client.post('http://localhost:3000/echo', {json: {a: 1}, body: 'b'})],
+    [
+      'a beforeRequest hook writes options.json',
+      () =>
+        hooked({
+          beforeRequest: [
+            (options) => {
+              options.json = {b: 2};
+            },
+          ],
+        }).post('http://localhost:3000/echo', {json: {a: 1}}),
     ],
   ];
 

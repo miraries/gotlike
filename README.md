@@ -454,10 +454,12 @@ the stream, as got does: the request goes with the body the hook set, or none, a
 accepted and discarded.
 
 To change the body from a hook, **write `options.body`**. `json` and `form` have already been serialised into it
-by the time hooks run, as they have in got, so assigning `options.json` there has no effect. `content-length` is
-re-derived from whatever `options.body` ends up as, unless you set one explicitly. Then it is yours to keep in
-step: undici checks an explicit `content-length` against the body it is about to send and fails the request on a
-mismatch.
+by the time hooks run, as they have in got, so assigning `options.json` or `options.form` there would not be sent.
+On a request with a body that assignment is a `ValidationError`, as got's setters refuse it (unless the client has
+`validate: false`); on one without, it is ignored, as in got. Changing the object in place (`options.json.a = 1`) is not caught and not sent either.
+`content-length` is re-derived from whatever `options.body` ends up as, unless you set one explicitly. Then it is
+yours to keep in step: undici checks an explicit `content-length` against the body it is about to send and fails
+the request on a mismatch.
 
 ### Credentials do not cross an origin
 
@@ -514,6 +516,13 @@ back to the request; handlers already ran and are not re-entered.
 A body is *replaced*, not merged: passing any of `json`, `body` or `form` drops the other two and
 the `content-type` that described the old one, so a retry can change a json body to a form. Passing
 none keeps the first attempt's body and its `content-type`, which is what a token refresh wants.
+Handing back `response.request.options`, whose `json` sits beside the `body` serialised from it, is
+not two bodies: what is identical to the first attempt's counts as not passed, so spreading them with a
+new one (`{...response.request.options, body}`) sends the new one. Their header object is the first
+attempt's too, and counts as naming nothing: its `content-type` goes with the old body, and on another
+origin its credentials go too, as in got. Pass a header object of your own for headers you mean.
+A `json` object named on its own (`{json: options.json}`) is serialised again, so a payload you changed
+in place goes out changed.
 
 The retried response is passed to the hooks *before* the one that retried, and no further, so a
 refresh hook never sees its own retry, and an earlier logging hook runs once per attempt. This is
@@ -692,6 +701,16 @@ redirect or a retry.
 
 `beforeRequest` hooks see the `FormData` itself, before it is encoded, so a hook can still add a
 signed field to it.
+
+Only one of `json`, `form` and `body` may be set: two is a `ValidationError`, as got refuses them, on a
+request, a client and a `retryWithMergedOptions` alike. Under `validate: false` the first of them, in that
+order, is sent.
+
+Unlike got, which clears `json`/`form` once it has serialised them, gotlike leaves them on the options
+beside the serialised `body`, so `response.request.options.json` (and `error.options.json`) still holds
+the object the caller passed, at any point of the request. The exception is a `beforeRequest` hook that
+moves the request to another origin without setting a body of its own, which clears all three (see
+[Credentials do not cross an origin](#credentials-do-not-cross-an-origin)).
 
 ## Compression
 

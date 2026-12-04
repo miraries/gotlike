@@ -180,6 +180,26 @@ belongs to one request; a client built with `json` was otherwise sending it on e
 `baseHasBody` flag is computed once in the constructor so the hot path pays one boolean test rather than three
 property reads.
 
+**At most one of the three may be set, on every route** (`validateOptions`: a call, a client, an `extend()` and a
+retry). `call()` resolves `json` -> `form` -> `body`, so a second one was dropped without a word. got refuses every
+pair in its setters, per request and on `extend()` (measured against got 16). With `validate: false` the precedence
+still decides, and a test pins it. A client's own pair is refused although it is never sent, because the same pair
+on a call is an error.
+
+**Every site that swaps one body for another goes through `replaceBody(target, source)`**, which assigns all three
+at once - `formOptions` stripping the defaults, the retry merge, the cross-origin retry, `stripCrossOrigin` (with
+`noBody`) and `extend()`. Each used to clear the fields one by one, and every body bug in the retry merge's history
+was a site where a stale field survived next to the new one and outranked it in `call()`. `extend()` is the one
+that came with the check: a client's body is never sent, but the constructor validates the merged options, so
+`extend({json}).extend({body})` - which got accepts, keeping no body on a client at all - was two bodies until the
+extension's replaced the parent's.
+
+**Unlike got, the source is kept beside the serialised body.** got clears `json`/`form` once it has written
+`options.body` (its setters would refuse the pair otherwise); here `call()` writes `options.body` and leaves `json`
+and `form` alone, so `response.request.options.json` and `error.options.json` still hold the caller's object.
+That is why the hook check below compares rather than traps, and why the retry has to drop an inherited body
+before validating (see "A retry may hand back the request's own options").
+
 `call()` does the actual undici request, in this order: resolve the URL (`resolveUrl` joins `prefixUrl` without
 doubling slashes and writes the result back to `options.url`), serialize `json` into `options.body`, run
 `beforeRequest` hooks, `undici.request` (or `undici.pipeline` when `isStream`), read/parse by `responseType`,
@@ -547,10 +567,41 @@ retry/`formOptions` invariant table is what holds it there.
 **A retry may hand back the request's own options** — `retry(response.request.options)`, or a spread of them —
 because got documents exactly that. Formed options carry the client's `hooks`, `retry`, `handlers` and the other
 create/extend-only options, so validating them as a per-request call made every such retry a `ValidationError` on
-any client with an `afterResponse` hook, i.e. on every client that could call it. `withoutInheritedClientOptions`
+any client with an `afterResponse` hook, i.e. on every client that could call it. `withoutInheritedOptions`
 drops a create/extend-only key whose value is *identical* to the one the request already carries before the check
 runs; a hook naming a different `hooks` or `retry` is still refused. Found by got's own suite
 (`infinite-loop-issue.ts`, and the `reusing request options` rows of `hooks.ts`).
+
+It drops an identical body the same way, for two reasons. A json request's formed options carry the serialised
+`body` beside the `json`, so handing them back would name two bodies and be refused by the one-body check. And a
+spread with a new body, `{...response.request.options, body}`, carried the first attempt's `json` along, which
+outranks `body` in `call()`: the old json went out again and the hook's body never left the process (the same
+for a new `form`). **An identical `body` always goes; an identical `json`/`form` only when it comes with another
+body** - a new one, or the old serialised `body` (the handed-back shape). Dropping a lone identical `json` broke
+`retry({json: options.json})` after an in-place change: it is a request to serialise again, and the
+`content-length` drop that comes with naming a body is what keeps an explicit stale length from failing the
+dispatch. The test for that one passes on the old code and is there to keep it so.
+
+**The request's own header object handed back names nothing** (`ownHeaders` in the retry merge). `hookSet` asked
+whether `newOptions.headers` had the header, and the spread's header object *is* the first attempt's - so the
+`content-type` `call()` wrote for the old body counted as the hook's and labelled the new one (a form went out as
+`application/json`), and a spread to another origin kept `authorization` and the rest, which is the credential
+leak the cross-origin strip exists to stop. Compared by identity, the same rule as the body and the client-only
+options; a header object the hook built itself still names every header in it, equal values included, which is
+the "re-asserted the same string" case `trackHookWrites` is about. Measured against got 16, which drops the
+inherited `content-type` and credentials on the same spread.
+
+Two things a hook writes *into* that object still count, because got keeps them and they are ordinary: an
+`authorization` answering a challenge (`o.headers.authorization = 'Digest …'; retry({...o})`), and a
+`content-type` for the new body. Both are told apart from what gotlike wrote itself by value. A `content-type`
+other than the one `call()` derived for the old body (`derivedContentType`) is the hook's. An `authorization`
+other than the Basic one `call()` derived from the credentials is the hook's - recorded on the options under the
+`derivedAuthorization` symbol when it is derived (one write, only on requests carrying credentials), because the
+credentials themselves cannot be compared: got's own suite mutates `response.request.options.username` and
+hands back that same object, where old and new are one value. Comparing credentials by identity was tried and
+failed exactly that test (`preserves explicit replacement credentials when reusing request options
+cross-origin`), which passes now. Without the exception, the spread's ever-present `username`/`password` read as
+new credentials, deleted the hook's Digest header and derived Basic auth back over it.
 
 **A hook can throw `new HTTPError(response)` or `new ParseError(cause, response)`**, got's signatures, which the two classes
 take as overloads. A `RequestError` a hook throws is reported as it is, through `runErrorHooks`, not rewrapped. An
@@ -707,12 +758,17 @@ symptom was a 401 from the host the hook had just authenticated to.
 hook throws. The `afterResponse` loop was the last uncovered path; it has its own `try` now.
 
 **`json`/`form` are serialised into `options.body` *before* the `beforeRequest` hooks run**, which is where got
-does it too, so a hook that rewrites `options.json` is writing to something already consumed and the original body
-goes out. Measured against got 16, which is *louder* about it rather than different: assigning `options.json` in a
-got hook throws (``Expected value which is `undefined`, received value of type `string`.``), because got's `json` setter
-asserts that `body` is still unset. **Write `options.body` instead** — that works here, and `content-length` is
-re-derived from it (in got it is not, and the stale length gets the request rejected). Reordering the two to make
-`options.json` writable would be a divergence from got, so it is documented rather than changed.
+does it too, so a hook that rewrites `options.json` is writing to something already consumed. That used to be a
+silent no-op, and the original body went out. got 16 throws on the write (``Expected value which is `undefined`,
+received value of type `string`.``), because its `json` setter asserts that `body` is still unset - and on a
+request *without* a body it lets the write stand and sends nothing. Both halves are matched now: after the hook
+loop, a `json`/`form` that changed to a defined value while `options.body` is set is a `ValidationError` naming
+`options.body` as the fix (skipped under `validate: false`, as the one-body check is). Compared after the loop (two reads before, a few compares after, only for clients with
+`beforeRequest` hooks) rather than trapped with accessors like `body` is, which keeps it off the cost the Proxy
+note above is about; the price is that an in-place change (`options.json.a = 1`) is invisible, and the README says
+so. **Write `options.body` instead** — that works here, and `content-length` is re-derived from it (in got it is
+not, and the stale length gets the request rejected). Reordering the two to make `options.json` writable would be a
+divergence from got.
 
 **The pre-request work in `call()` has its own `try`.** The url resolution, body serialisation and the
 `beforeRequest` hook loop all sit inside it, so a throwing hook (or a circular `json`) becomes a `RequestError`
@@ -937,7 +993,8 @@ Two things that cost real debugging and are easy to undo:
 
 # Bodies and decompression
 
-`json` → `form` → `body` in precedence order; the first two set a `Content-Type` unless one is already present
+`json` → `form` → `body` in precedence order (reachable only with `validate: false`: otherwise two of them are a
+`ValidationError`); the first two set a `Content-Type` unless one is already present
 (checked case-insensitively, because undici would otherwise send both and the server picks). `decompress` is
 instance-level and drives two things that must agree: composing `interceptors.decompress()` and sending an
 `accept-encoding` header. undici's interceptor decompresses based on the response only — it never asks for
