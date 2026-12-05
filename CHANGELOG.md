@@ -4,6 +4,14 @@ All notable changes to this project are documented here. This project adheres to
 [semantic versioning](https://semver.org/spec/v2.0.0.html); while the major version is `0`, a
 minor bump is where breaking changes land.
 
+## 0.13.1 - 2026-12-05
+
+### Changed
+
+- **No lint warnings left**, and no change in behaviour. The dedupe abort isolation checks that a request parked on
+  another is one of its own handlers rather than assuming it, so a handler undici might hand it in future is passed
+  through instead of failing inside dedupe.
+
 ## 0.13.0 - 2026-12-05
 
 ### Breaking
