@@ -71,7 +71,7 @@ const VOLATILE_RESPONSE_HEADERS = new Set(['date', 'connection', 'keep-alive', '
  * default gap rather than the behaviour it names. A scenario that is *about* one of these
  * overrides it explicitly on both sides.
  */
-const BASELINE = {retry: {limit: 0}, followRedirect: false} as const;
+export const BASELINE = {retry: {limit: 0}, followRedirect: false} as const;
 
 let server: ParityServer | undefined;
 
@@ -103,7 +103,7 @@ export function setupParityServer(): () => ParityServer {
 const boundaryInHeader = /boundary=[-\w]+/;
 const boundaryInBody = /-{2,}[-\w]+/g;
 
-function normaliseWire(record: WireRecord): unknown {
+export function normaliseWire(record: WireRecord): unknown {
   const headers: Record<string, unknown> = {};
   const multipart = String(record.headers['content-type'] ?? '').startsWith('multipart/');
 
@@ -318,7 +318,7 @@ export type Rng = {
 };
 
 /** mulberry32 - small, fast, and good enough to explore an input space. */
-function makeRng(seed: number): Rng {
+export function makeRng(seed: number): Rng {
   let state = seed >>> 0;
 
   const next = () => {
@@ -361,6 +361,22 @@ export type PropertySpec<I> = {
   generate: (rng: Rng) => I;
   /** Run one input against one client. Whatever is returned is compared across the two. */
   run: (client: ParityClient, base: string, input: I) => Promise<unknown>;
+  /**
+   * Recorded differences on a single request header for this input, each with the exact value each
+   * client sends - the generated counterpart of `Scenario.divergence`. Both values are asserted, so the
+   * property fails if gotlike drifts and if a got upgrade changes got; the header is then left out of
+   * the comparison, and everything else about the case is still compared exactly.
+   */
+  divergences?: (input: I) => WireDivergence[];
+};
+
+export type WireDivergence = {
+  reason: string;
+  /** Which request of the case, in the order the server saw them. */
+  request: number;
+  header: string;
+  got: unknown;
+  gotlike: unknown;
 };
 
 /**
@@ -406,6 +422,26 @@ export function propertyTest<I>(name: string, spec: PropertySpec<I>): void {
         }
 
         observations[label] = {returned, wire: server.wire.map(normaliseWire)};
+      }
+
+      for (const divergence of spec.divergences?.(input) ?? []) {
+        for (const label of ['got', 'gotlike'] as const) {
+          const headers = (observations[label] as {wire: {headers: Record<string, unknown>}[]}).wire[divergence.request]
+            ?.headers;
+
+          assert.deepStrictEqual(
+            headers?.[divergence.header],
+            divergence[label],
+            `${name}\n\n${label} no longer sends the \`${divergence.header}\` recorded for it (seed ${seed}, ` +
+              `case ${i}):\n${JSON.stringify(input, undefined, 2)}\n\nrecorded divergence: ${divergence.reason}`,
+          );
+
+          delete headers?.[divergence.header];
+        }
+
+        if (!inventory.some((entry) => entry.reason === divergence.reason)) {
+          inventory.push({name, reason: divergence.reason});
+        }
       }
 
       assert.deepStrictEqual(

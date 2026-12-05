@@ -26,6 +26,17 @@ minor bump is where breaking changes land.
 Under `validate: false` none of these checks runs on a request, a hook, a handler or a retry, and the old behaviour
 stands; a client's own options are validated when it is built either way, as every client option is.
 
+### Changed
+
+- **An explicit `authorization` beats new credentials on a retry**, as in got: `retry({username})` used to replace
+  the caller's `Bearer` header, or one a hook wrote, with Basic auth. Only the header gotlike derived from the old
+  credentials is replaced now. A copy of the request's header object handed back with new credentials keeps the
+  copied header too, as got's tracked header assignment does.
+- **A retry keeps the caller's `content-type` for a new body of any kind**, as got does. It used to be dropped when
+  the body changed kind (`json` to `form`); only the one gotlike derived goes now.
+- **A retry to another origin with no body named drops `content-type` and `content-length` with the body**, whoever
+  set them, as got's `clearBody` does - a header object of the hook's own naming one included.
+
 ### Fixed
 
 - **A retry spreading the request's own options with a new body sends that body, labelled for it.**
@@ -82,9 +93,10 @@ stands; a client's own options are validated when it is built either way, as eve
   second call carried the first call's appended signature into it. A replay encodes the caller's form, which the
   hooks then sign again, rather than repeating the field - or, after a hook moved the request to another origin,
   the form the hook assigned there, never the caller's.
-- **What a hook writes into `response.request.options` counts when it retries with an object of its own**: a body
-  written there (`o.body = 'raw'; retry({headers})` sent the old json), credentials, and a credential header beside a
-  url written there.
+- **What a hook writes into `response.request.options` is sent when it retries with an object of its own**: a body
+  written there (`o.body = 'raw'; retry({headers})` sent the old json) and credentials. On another origin only what
+  that object names survives, as in got, so a header or body written in place goes with the caller's; this used to
+  keep a credential header written there beside a url written there, which sent more to the new origin than got.
 - **A `beforeRequest` hook naming one half of the credentials keeps the other half from the url's userinfo**, as
   got does: `http://:secret@h` with `options.username = 'u'` sends `u:secret`, not `u:` - on the same origin only.
 - **A `beforeRequest` hook moving the request to another origin clears the caller's `username`/`password` it did
@@ -107,6 +119,16 @@ stands; a client's own options are validated when it is built either way, as eve
   was inherited and read as explicit, so a hook setting `options.username` on every attempt had it ignored.
 - **A handler calling `next` again on a `FormData` request** sends the form again instead of failing with
   `The body stream has already been consumed`, as in got.
+
+- **An object of the hook's own that reuses the request's `URL` names what it names.** `retry({url: o.url, body:
+  o.body, ...})` after moving `o.url` in place was read as the request's options handed back, so a body and
+  credentials equal to the first attempt's were dropped as inherited and the new origin got an empty, anonymous
+  request.
+
+Every rule above for `afterResponse` retries is now checked by a generated test that runs each case through got 16
+and gotlike and compares the wire (`src/parity/retry-property.spec.ts`): the first request's credentials and body,
+nine ways of handing the retry over, and what the hook changes. Four differences are pinned there with the value
+each side sends, and in the README.
 
 Per-request cost, measured in separate interleaved processes against a null dispatcher (medians of 8): `formOptions`,
 where the one-body check runs, at 139.0ns against 137.4ns before, and a whole POST through a client with a

@@ -499,10 +499,23 @@ same origin.
 That holds for a retry written into `response.request.options` too (`o.url = other; retry(o)`, as
 got documents), judged against what the first attempt was actually sent with. A credential header
 written there is the hook's when it differs from the one sent, and changed `username`/`password` are
-used. got tracks the write itself, so it also keeps a value written there *unchanged*, and a body
+used. Retry with an object of your own instead (`retry({})`, `retry({headers})`) and what you wrote
+into `response.request.options` is still sent, but on another origin only what *that object* names
+survives, as in got: put the new origin's `authorization` and body in the object. got tracks the
+write itself, so it also keeps a value written there *unchanged*, and a body
 changed in place (`options.body.set(...)`); gotlike cannot tell either from one left alone, and strips it. The same
 goes for a `beforeRequest` hook that moves the request and re-assigns the caller's own `username` or `password`
 unchanged: write it into `options.headers.authorization` instead.
+
+Four more differences on a retry, each pinned against got 16 by a generated test: passing the request's own
+header object in an object of your own (`retry({url, headers: response.request.options.headers})`) names none of
+its headers here, so its cookie and credentials stay behind on another origin and new credentials replace its
+derived Basic header, where got counts every header in it as yours; a body written into
+`response.request.options` in place drops the `content-type` gotlike derived for the old json or form,
+where got labels the new body with it; once an explicit `authorization` was in play, got derives no Basic
+auth from credentials the hook names for another origin, where gotlike does; and beside a new url on the
+same origin, got sends only the credential half the hook changed (it keeps credentials in the url),
+where gotlike keeps the other half.
 
 `beforeError` runs for streamed requests too, for *every* stream failure and not just an error
 status, and a stream's `HTTPError` carries the same `error.response` a non-streamed one does. It
@@ -525,10 +538,13 @@ replaced). A key you pass as `undefined` leaves the first attempt's value standi
 clearing it, as it does everywhere else here and as it does in got. So forwarding
 `{method: req.method, throwHttpErrors: cfg.throwHttpErrors}` from somewhere those can be absent
 retries the request as it was rather than as a `GET` that no longer throws. It goes straight
-back to the request; handlers already ran and are not re-entered.
+back to the request; handlers already ran and are not re-entered. New `username`/`password` replace
+the Basic header derived from the old ones, never an `authorization` you or the hook set: as in got,
+an explicit header beats credentials.
 
 A body is *replaced*, not merged: passing any of `json`, `body` or `form` drops the other two and
-the `content-type` that described the old one, so a retry can change a json body to a form. Passing
+the `content-type` gotlike derived for the old one, so a retry can change a json body to a form. A
+`content-type` you set is kept for a body of any kind, as got keeps it. Passing
 none keeps the first attempt's body and its `content-type`, which is what a token refresh wants; a
 `FormData` is encoded again, with the `content-type` generated for that encoding. Handing back
 `response.request.options`, whose `json` sits beside the `body` serialised from it, is
@@ -727,7 +743,8 @@ order, is sent (a client's own options are validated when it is built either way
 Unlike got, which clears `json`/`form` once it has serialised them, gotlike leaves them on the options
 beside the serialised `body`, so `response.request.options.json` (and `error.options.json`) still holds
 the object the caller passed, at any point of the request. The exception is a `beforeRequest` hook that
-moves the request to another origin without setting a body of its own, which clears all three (see
+moves the request to another origin, which clears the caller's `json`/`form` - and the body too, unless the
+hook set one of its own (see
 [Credentials do not cross an origin](#credentials-do-not-cross-an-origin)).
 
 ## Compression

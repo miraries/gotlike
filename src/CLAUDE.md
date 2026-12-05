@@ -620,6 +620,22 @@ options; a header object the hook built itself still names every header in it, e
 the "re-asserted the same string" case `trackHookWrites` is about. Measured against got 16, which drops the
 inherited `content-type` and credentials on the same spread.
 
+**The rules, and how they are checked.** A retry handed the request's own options, or a spread of them
+(`isHandedBack`), is judged by what changed against what was sent - a spread means the same writes made in place.
+A retry handed any other object keeps the hook's in-place writes as values, but on another origin only what that
+object names survives, and a body nobody named takes its `content-type` and `content-length` with it, whoever set
+them. An `authorization` or `content-type` that is not the one gotlike derived beats credentials and a new body
+(above). **`src/parity/retry-property.spec.ts` is the definition**: it generates the request, the hook's shape and
+its changes, runs each case through got 16 and gotlike, and compares the wire. What differs is pinned per header with
+the value each side sends (`divergences` in `retry-cases.ts`): the request's own header object passed in an object
+of the hook's own (got counts every header in it as the hook's and sends the caller's cookie and credentials to the
+new origin; here it names nothing, failing closed), got keeping the type derived for the old body when a
+body is written in place, got deriving no Basic auth once an explicit `authorization` was in play, and got dropping
+the credential half a hook left alone beside a new url (its credentials live in the url). A change here that makes it
+disagree is either a bug or a new divergence to record there; a hand-written test for a new shape belongs in the
+generator instead. Every body in it serialises to 7 bytes on purpose: got keeps a stale `content-length` after a body
+change and truncates or hangs, which is got's bug and not one to copy.
+
 **"The first attempt's" means what it was sent with, not `options`** (`SentRequest`, taken in `call()` before the
 `afterResponse` hooks run and passed into the retry). The hook is handed the very options the request was sent with,
 and got documents writing into them: `o.url = other; retry(o)`. Compared with `options`, every in-place write was
@@ -656,15 +672,15 @@ json/form drops an explicit `content-length` unless the hook set one - the json 
 undici rejects a stale length.
 
 In that shape a header object of the hook's own may be a copy of the old one (`headers: {...o.headers, x}`), which
-names every header the first attempt carried. Every header decision in the retry merge goes through one `named(name,
-inherited)`: in the handed-back shape a header is the hook's only when it differs from the value sent (credentials,
-`content-length`, and `content-type` on another origin) or the one gotlike derived (`authorization`, and
-`content-type` for a new body on the request's own header object); otherwise it is `hookSet`. **Except
-`content-type` beside a new body in a header object of the hook's own**, copy or not: that is the hook's whatever
-its value, as got keeps it (measured: `retry({form, headers: {...o.headers}})` sends the form as
-`application/json`), and comparing it by value removed an explicit `application/json` beside a raw json body. The
-handler path follows: the derived type goes only from the header object `call()` wrote it into. It was three spellings, and each fix to one shape left
-another sending the old `content-type`, `content-length` or credentials. `username` and `password` are judged one at
+names every header the first attempt carried. The cross-origin strip goes through one `named(name, inherited)`: in
+the handed-back shape a header is the hook's only when it differs from the value sent; otherwise it is `hookSet`.
+`authorization` and `content-type` beside a new body or new credentials go by a second rule, the same for both and
+for every shape: **kept when a header object of the hook's own names it, or when it is not the one gotlike
+derived** (`derivedCredentials.authorization`, `sentRecord.contentType`). A copy names the derived value too, as got's
+tracked wholesale assignment does (measured: `retry({form, headers: {...o.headers}})` sends the form as
+`application/json`, and a copied Basic header beats a new `username`). The handler path follows: the derived type
+goes only from the header object `call()` wrote it into. These used to be three spellings, and each fix to one
+shape left another sending the old `content-type`, `content-length` or credentials. `username` and `password` are judged one at
 a time, as got does (measured: `o.username = 'u2'` alone to another origin sends `u2:`), or the unchanged password
 went along with a changed username. The query is compared by value as well as identity, at retry time only, so an
 in-place `o.searchParams.token = 'new'` beside a new url is the hook's - parameter by parameter (`wasSent`), since a
@@ -688,9 +704,13 @@ changing only the password had the caller's username paired with it (got sends `
 A body the hook wrote for the new origin also takes the caller's `json`/`form` off the options
 (`replaceBody(options, {body})`), and the revert of an ignored `json` runs only on a request that had no body before
 the hooks: otherwise a retry of those options serialised the caller's json over the hook's body, for the new origin.
-What a hook writes into the request's own options counts however it then retries: a url written there is named
-(as before), and so is a body (`o.body = 'raw'; retry({headers})` lost to the inherited json) and, beside such a url,
-a credential header that differs from the one sent (`writtenInPlace` in `named`). `isHandedBack` also recognises the
+What a hook writes into the request's own options is carried however it then retries: a url written there is named
+(as before), and a body (`o.body = 'raw'; retry({headers})` lost to the inherited json) and credentials are carried
+as values. **On another origin only what an object of the hook's own names survives** (`objectNamesBody`, `hookSet`):
+a header or body written in place and then retried with `{}` or `{headers}` is stripped with the caller's, as got's
+`mergeNextRequestOptions` strips everything the object passed does not name. This used to count a header written in
+place as the hook's (`writtenInPlace`), which sent more to the new origin than got does. Credentials written in
+place do survive, as in got, whose credentials live in the url, where a changed one counts as the hook's. `isHandedBack` also recognises the
 request's own `URL` object, which is the shape on a client that records nothing and a spread with a header object
 of its own. `sentRecord.contentType` is carried onto the retry while the header it names stands and the hook named none.
 The dispatch's folded header copy (`sentRecord.folded`, recorded when an upper-case name forced one) counts as the
@@ -716,9 +736,8 @@ caller's fields to the other host. It is the form the hook *assigned*, copied wh
 body accessor), so a hook that assigns and then appends is not made to append twice. `crossedOrigin` is cleared at the
 start of every `call()` (and in the retry merge), only where present: a handler calling `next` again carried the
 earlier call's answer, and replayed the hooked form on a third send. In-place writes into the request's own options
-(body, credentials) are carried into the retry whatever object the hook passes; the request's own options and a
-spread of them carry them already, and one that only reuses their header object or `URL` did not. Credentials written into the request's own options are
-carried into a retry passed an object of the hook's own, like the url and the body. A direct call on a client that records nothing compares the handed-back
+(body, credentials) are carried into the retry whatever object the hook passes, as values; the request's own options
+and a spread of them carry them already, and one that only reuses their header object or `URL` did not. A direct call on a client that records nothing compares the handed-back
 `content-type` with `derivedContentType` of what was sent, the nearest answer without a record. Whatever the hooks made of it: one that built a signed `FormData` of
 its own from the caller's had the same duplicate when its form was the one replayed. On a handler's second `next`
 the replay runs after the body is settled, or a json the handler swapped in got the form back beside it.
@@ -804,12 +823,15 @@ derived from the old credentials, and on a retry that header was the first attem
 nothing and the header read as explicit: a hook setting `options.username` on every attempt had it ignored on the
 retry. The recorded `derivedCredentials.authorization` is what tells the two apart there.
 
-**New credentials on the retry drop the stale `authorization`.** `call()` only derives a Basic-auth header when
+**New credentials on the retry drop the stale *derived* `authorization`.** `call()` only derives a Basic-auth header when
 none is present yet, so the first attempt's header survived the merge and was read as "already set" — the hook's
 credentials never left the process. That covers a `url` carrying userinfo as well as explicit
 `username`/`password`, since `retry({url: 'http://user2:pass2@host/p'})` is the same intent by the other route, and
 it is gated on `parseUserinfo`: with the scan off nothing would re-derive the header and the retry would go out
-anonymous. A hook's own `authorization` header still wins. Measured against got 16, which uses a new url's
+anonymous. **Only the header gotlike derived goes**: any other - the caller's, one the hook wrote in place, one a
+header object of the hook's own names, a copy of the derived one included - beats the credentials, as an
+`authorization` header always does in got (it derives Basic auth only where there is none). Dropping the caller's
+`Bearer` for Basic auth from a hook's `username` was a difference the generated retry property found. Measured against got 16, which uses a new url's
 credentials and keeps the previous ones for a new url that carries none — so a url without userinfo deliberately
 leaves the header alone.
 
@@ -822,8 +844,10 @@ the *first* response reports having been sent with.
 outrank a `body` or `form` the hook had just set: measured, a hook returning `retry({form: {q: 'x'}})` after a
 `json: {a: 1}` first attempt re-sent `{"a":1}` labelled `application/json`, and the form never left the process.
 So if `newOptions` names any of the three, the other two are cleared — the same mutual exclusion `formOptions`
-applies to the client defaults via `baseHasBody` — and the stale `content-type` is dropped so `call()` re-derives
-it, unless the hook set a `content-type` itself. A hook that names *no* body keeps the first attempt's body and
+applies to the client defaults via `baseHasBody` — and the `content-type` gotlike derived for the old body is
+dropped so `call()` re-derives it. Any other is kept, for a body of any kind, as got keeps an explicit one: the
+caller's (it used to go whenever the body changed kind, which got does not do), one the hook wrote, one its object
+names. A hook that names *no* body keeps the first attempt's body and
 content-type, which is what a token refresh wants.
 
 **An explicit `content-length` goes with it, for the same reason and under the same conditions.** It describes the

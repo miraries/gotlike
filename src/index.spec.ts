@@ -2400,7 +2400,7 @@ test('an afterResponse retry sends a query, a json and a cookie written into the
  * for the old header, read as the hook's. And a handler writing a capitalised `Authorization` on a
  * request with credentials had Basic auth derived over it.
  */
-test('a copied header object is still the first attempt’s, and a handler’s capitalised Authorization stands', async () => {
+test('a copied header object stays behind on another origin, names its headers on the same one, and a handler’s capitalised Authorization stands', async () => {
   const basic = (user: string) => `Basic ${Buffer.from(`${user}:p`).toString('base64')}`;
   const retried = (change: (options: FormedOptions) => Parameters<RetryWithMergedOptions>[0]) =>
     createClient({
@@ -2425,6 +2425,8 @@ test('a copied header object is still the first attempt’s, and a handler’s c
     url: 'http://127.0.0.1:3000/echo',
     headers: {...options.headers, 'x-trace': '1'},
   }));
+  // On the same origin a copy names what it carries, the derived Basic header included, and an explicit
+  // `authorization` beats credentials, as in got (whose wholesale header assignment is tracked as written).
   const rotated = await retried((options) => ({...options, username: 'u2', headers: {...options.headers}}));
   // The derived header named for another origin on purpose, in an object of the hook's own, is sent.
   const mirrored = await retried((options) => ({
@@ -2454,7 +2456,7 @@ test('a copied header object is still the first attempt’s, and a handler’s c
     [moved.body.headers['authorization'], moved.body.headers['cookie'], moved.body.headers['x-trace']],
     [undefined, undefined, '1'],
   );
-  assert.strictEqual(rotated.body.headers['authorization'], basic('u2'));
+  assert.strictEqual(rotated.body.headers['authorization'], basic('u'));
   assert.strictEqual(mirrored.body.headers['authorization'], basic('u'));
   assert.deepStrictEqual([form.body.body, form.body.headers['content-type']], ['f=1', 'application/json']);
   assert.deepStrictEqual([raw.body.body, raw.body.headers['content-type']], ['{"b":2}', 'application/json']);
@@ -2892,7 +2894,44 @@ test('a url password does not follow a move to another origin, and an ignored js
  * a new url was stripped. A direct call on a client that records nothing recognises the request's own
  * options by their `URL`. And the `content-type` gotlike derived stays its own across a retry.
  */
-test('writes into the request’s own options count when the retry passes an object of its own', async () => {
+test('an object of the hook’s own reusing the request’s URL names what it names', async () => {
+  // Read as the request's options handed back, the body equal to the one sent was dropped as inherited, and the
+  // credentials named for the mirror were stripped as unchanged: the mirror got an empty, anonymous request.
+  const mirroring = createClient({
+    responseType: 'json',
+    hooks: {
+      afterResponse: [
+        (response, retryWithMergedOptions) => {
+          const o = response.request.options;
+
+          if (o.context['retried']) {
+            return response;
+          }
+
+          (o.url as URL).host = '127.0.0.1:3000';
+
+          return retryWithMergedOptions({
+            url: o.url,
+            body: o.body,
+            headers: {authorization: o.headers['authorization']},
+            context: {retried: true},
+          });
+        },
+      ],
+    },
+  });
+  const response = await mirroring.post<Echo>('http://localhost:3000/echo', {
+    body: 'PAYLOAD',
+    headers: {authorization: 'Bearer secret'},
+  });
+
+  assert.deepStrictEqual(
+    [response.body.headers['host'], response.body.body, response.body.headers['authorization']],
+    ['127.0.0.1:3000', 'PAYLOAD', 'Bearer secret'],
+  );
+});
+
+test('writes into the request’s own options are carried when the retry passes an object of its own', async () => {
   const retryOnce = (change: (options: FormedOptions) => Parameters<RetryWithMergedOptions>[0]) =>
     createClient({
       responseType: 'json',
@@ -2929,9 +2968,12 @@ test('writes into the request’s own options count when the retry passes an obj
   }).post<Echo>('http://localhost:3000/echo', {json: {a: 1}, headers: {authorization: 'Bearer old'}});
 
   assert.strictEqual(body.body.body, 'raw');
-  assert.strictEqual(credential.body.headers['authorization'], 'Bearer new');
+  // As values, though: on another origin only what the object names survives, as in got, and the header
+  // written in place goes with the caller's.
+  assert.strictEqual(credential.body.headers['authorization'], undefined);
 
-  // Credentials written there beside a url written there count too, as with `retry(o)`.
+  // Credentials written there beside a url written there are carried too, and survive the move, as in got:
+  // its credentials live in the url, and a changed one counts as the hook's.
   const credentials = await retryOnce((options) => {
     options.url = new URL('http://127.0.0.1:3000/echo');
     options.username = 'u2';
@@ -12655,10 +12697,13 @@ test('a response carries its trailers', async () => {
   });
 });
 
-test('a retry with another json body keeps an explicit content-type, a change of kind drops it', async () => {
-  for (const [retried, expected] of [
-    [{json: {b: 2}}, 'application/vnd.api+json'],
-    [{form: {b: 2}}, 'application/x-www-form-urlencoded'],
+test('a retry keeps the caller’s content-type for a body of any kind and drops only a derived one', async () => {
+  // got keeps a `content-type` that was set explicitly whatever the new body is, and regenerates only one
+  // it derived itself - so the caller's type stays for a form too.
+  for (const [retried, headers, expected] of [
+    [{json: {b: 2}}, {'content-type': 'application/vnd.api+json'}, 'application/vnd.api+json'],
+    [{form: {b: 2}}, {'content-type': 'application/vnd.api+json'}, 'application/vnd.api+json'],
+    [{form: {b: 2}}, {}, 'application/x-www-form-urlencoded'],
   ] as const) {
     let retriedOnce = false;
     const retrying = client.extend({
@@ -12679,7 +12724,7 @@ test('a retry with another json body keeps an explicit content-type, a change of
     });
     const response = await retrying.post<{headers: Record<string, string>}>('http://localhost:3000/echo', {
       json: {a: 1},
-      headers: {'content-type': 'application/vnd.api+json'},
+      headers,
     });
 
     assert.strictEqual(response.body.headers['content-type'], expected);

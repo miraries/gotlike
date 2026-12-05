@@ -44,6 +44,15 @@ Three pieces:
   `options.headers` in place, so the case where a hook assigns a new object went unexercised and lost the hook's
   own credentials. When a bug turns out to be "nobody passed it that way", widen the generator rather than
   adding one more example.
+- **`retry-cases.ts` / `retry-property.spec.ts`** — the same comparison over generated `afterResponse` retries: how
+  the first request carries credentials, a cookie and a body, nine ways the hook hands the retry over (an object of
+  its own, alone or reusing the request's `URL` or header object, the request's options written in place, `{}` after
+  such writes, a spread, with and without a copied header object), and what it changes. It is the definition of the retry merge's cross-origin and body rules (see
+  `src/CLAUDE.md`), written after nineteen review rounds of hand-written cases each found one more shape. A generated
+  case can diverge on a single header, and `divergences` pins that header with the exact value each client sends
+  (`PropertySpec.divergences`), so both sides stay pinned as a scenario's `divergence` does. Every body serialises to 7
+  bytes, because got keeps a stale `content-length` after a body change and truncates or hangs - a got bug the
+  generator would otherwise report on every case that changes a body.
 - **`nock-harness.ts` / `nock-parity.spec.ts`** — the same idea for the mocking shim, against **real nock 15**.
   nock intercepts node's http stack and the shim replaces undici's global dispatcher, so each side is driven by
   the client it can actually intercept — nock with got, the shim with gotlike — and what is compared is the only
