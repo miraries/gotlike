@@ -13,7 +13,7 @@ against itself, and CI fails on any result that isn't already listed with a reas
 
 | suite | passing | deliberately not supported | deliberate difference | not about the client | harness |
 | --- | --- | --- | --- | --- | --- |
-| got 16.2.0, against gotlike | **50.9%** (1053 of 2069) | 540 | 412 | 33 | 31 |
+| got 16.2.0, against gotlike | **51.1%** (1057 of 2069) | 540 | 408 | 33 | 31 |
 | nock 15.0.7, against `gotlike/nock` | **60.5%** (213 of 352) | 67 | 39 | 32 | 1 |
 
 gotlike covers the common cases rather than all of got, so these numbers are not a target of 100%. Every failure is
@@ -251,7 +251,13 @@ with node's `write after end`. A `beforeRequest` hook can answer with a `{status
 response but not with a native `ClientRequest` or `IncomingMessage`. A key named as `undefined` is the
 same as leaving it out everywhere, `searchParams` included, where got 16 treats that one as a reset.
 A `beforeRequest` hook replacing `options.signal` drops the original. A non-function in `handlers` is a
-`ValidationError`, as every bad option is, where got throws a `TypeError`.
+`ValidationError`, as every bad option is, where got throws a `TypeError`. A handler may hand `next` a copy
+of its options (`next({...options, body})`), where got insists on the object it was given; a body set on the
+copy replaces the caller's `json` or `form` rather than sitting beside it. Written in place
+(`options.body = ...` while `options.json` is set) it is a `ValidationError`, as got's setters refuse it, unless
+an earlier `next` has already sent those options. Setting `username`/`password` to `undefined` on options already
+sent names nothing, as `undefined` never does here, so the Basic header derived from them stays: delete
+`options.headers.authorization` to send none.
 
 **Bodies.** A body handed over as an iterable that makes a fresh iterator each time is replayable, so
 a failure while reopening it is a `RequestError` rather than an `UploadError`. A body a hook installed
@@ -490,6 +496,14 @@ the body it wants sent. A same-origin rewrite, the ordinary signing case, is unt
 url written differently (`http://h:80/` against `http://h/`, a host in another case) is still the
 same origin.
 
+That holds for a retry written into `response.request.options` too (`o.url = other; retry(o)`, as
+got documents), judged against what the first attempt was actually sent with. A credential header
+written there is the hook's when it differs from the one sent, and changed `username`/`password` are
+used. got tracks the write itself, so it also keeps a value written there *unchanged*, and a body
+changed in place (`options.body.set(...)`); gotlike cannot tell either from one left alone, and strips it. The same
+goes for a `beforeRequest` hook that moves the request and re-assigns the caller's own `username` or `password`
+unchanged: write it into `options.headers.authorization` instead.
+
 `beforeError` runs for streamed requests too, for *every* stream failure and not just an error
 status, and a stream's `HTTPError` carries the same `error.response` a non-streamed one does. It
 does not run when *you* destroy the stream; see [Errors](#errors).
@@ -515,8 +529,9 @@ back to the request; handlers already ran and are not re-entered.
 
 A body is *replaced*, not merged: passing any of `json`, `body` or `form` drops the other two and
 the `content-type` that described the old one, so a retry can change a json body to a form. Passing
-none keeps the first attempt's body and its `content-type`, which is what a token refresh wants.
-Handing back `response.request.options`, whose `json` sits beside the `body` serialised from it, is
+none keeps the first attempt's body and its `content-type`, which is what a token refresh wants; a
+`FormData` is encoded again, with the `content-type` generated for that encoding. Handing back
+`response.request.options`, whose `json` sits beside the `body` serialised from it, is
 not two bodies: what is identical to the first attempt's counts as not passed, so spreading them with a
 new one (`{...response.request.options, body}`) sends the new one. Their header object is the first
 attempt's too, and counts as naming nothing: its `content-type` goes with the old body, and on another
@@ -697,14 +712,17 @@ It does not reject it either; the request simply never leaves. So gotlike encode
 `content-type` with the boundary that encoding produced. An explicit `content-type` wins, as it
 does for `json` and `form`, and then the boundary is yours to get right. The body goes out as a
 stream, so a large upload is not held in memory and, unlike got's, cannot be replayed across a
-redirect or a retry.
+redirect or undici's own retry. A `retryWithMergedOptions` that names no body encodes the form again,
+as got does, and every `FormData` a retry sends gets a freshly generated `content-type`, since the
+first one's boundary names that encoding only (one you set yourself is kept).
 
-`beforeRequest` hooks see the `FormData` itself, before it is encoded, so a hook can still add a
-signed field to it.
+`beforeRequest` hooks see the `FormData` before it is encoded, so a hook can still add a signed field
+to it. They get a copy of yours, which is never changed, so a form reused for another call does not carry the
+signature along.
 
 Only one of `json`, `form` and `body` may be set: two is a `ValidationError`, as got refuses them, on a
 request, a client and a `retryWithMergedOptions` alike. Under `validate: false` the first of them, in that
-order, is sent.
+order, is sent (a client's own options are validated when it is built either way).
 
 Unlike got, which clears `json`/`form` once it has serialised them, gotlike leaves them on the options
 beside the serialised `body`, so `response.request.options.json` (and `error.options.json`) still holds
