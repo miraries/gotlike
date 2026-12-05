@@ -116,7 +116,7 @@ export function normaliseWire(record: WireRecord): unknown {
       multipart && name === 'content-type' ? String(value).replace(boundaryInHeader, 'boundary=<b>') : value;
   }
 
-  const body = multipart ? record.body.replace(boundaryInBody, '<b>') : record.body;
+  const body = multipart ? record.body.replaceAll(boundaryInBody, '<b>') : record.body;
 
   return {method: record.method, path: record.path, headers, body};
 }
