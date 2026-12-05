@@ -1813,6 +1813,8 @@ type CrossOriginState = {
   cookie2: unknown;
   host: unknown;
   proxyAuthorization: unknown;
+  username: string | undefined;
+  password: string | undefined;
 };
 
 function crossOriginState(options: FormedOptions): CrossOriginState {
@@ -1824,6 +1826,71 @@ function crossOriginState(options: FormedOptions): CrossOriginState {
     cookie2: headers['cookie2'],
     host: headers['host'],
     proxyAuthorization: headers['proxy-authorization'],
+    username: options.username,
+    password: options.password,
+  };
+}
+
+/**
+ * What a request was sent with, as far as an `afterResponse` retry needs to know: its url, its body
+ * and the credentials that must not follow it to another origin.
+ *
+ * The hook is handed the very options the request was sent with, and got documents writing into
+ * them and handing them back (`o.url = other; retry(o)`). Compared with those options, an in-place
+ * write is invisible - old and new are one object - so the retry merge read the hook's new url as
+ * the one already sent and kept the caller's `authorization` and credentials for an origin they
+ * were never meant for, and read `o.body = 'x'` on a json request as the body already sent and
+ * sent the old json. Taken before the hooks run, so it is what the request actually carried.
+ */
+type SentRequest = {
+  json: unknown;
+  form: RequestOptions['form'] | undefined;
+  body: RequestOptions['body'] | undefined;
+  url: string;
+  searchParams: RequestOptions['searchParams'] | undefined;
+  username: string | undefined;
+  password: string | undefined;
+} & Record<(typeof crossOriginHeaders)[number] | 'content-type' | 'content-length', unknown>;
+
+/**
+ * Whether two header values are one value. By element for an array, since the retry merge copies the
+ * header object and every array in it: compared by identity, a multi-valued `cookie` the hook never
+ * touched read as one it wrote, and went to another origin.
+ */
+function sameHeaderValue(a: unknown, b: unknown): boolean {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((value, index) => value === b[index]);
+  }
+
+  return a === b;
+}
+
+/**
+ * A header value as it is now: a copy of an array, so a hook adding to one in place
+ * (`o.headers.cookie.push(...)`) has changed it rather than this record as well. Only an array pays.
+ */
+function headerSnapshot(value: unknown): unknown {
+  return Array.isArray(value) ? [...value] : value;
+}
+
+function sentRequest(url: string, options: FormedOptions): SentRequest {
+  const headers = options.headers;
+
+  return {
+    url,
+    searchParams: options.searchParams,
+    json: options.json,
+    form: options.form,
+    body: options.body,
+    username: options.username,
+    password: options.password,
+    authorization: headerSnapshot(headers['authorization']),
+    cookie: headerSnapshot(headers['cookie']),
+    cookie2: headerSnapshot(headers['cookie2']),
+    host: headerSnapshot(headers['host']),
+    'proxy-authorization': headerSnapshot(headers['proxy-authorization']),
+    'content-type': headers['content-type'],
+    'content-length': headers['content-length'],
   };
 }
 
@@ -1832,6 +1899,12 @@ type HookWrites = {
   /** Header names, lower-cased, that a hook assigned or deleted - regardless of the value. */
   headers: Set<string>;
   body: boolean;
+  /**
+   * A `FormData` a hook assigned to `options.body`, as it was when assigned, before any later hook
+   * appended to it: what a replay of a request the hooks moved to another origin sends - see
+   * `encodedForm` in `call()`. A copy taken only when a `FormData` is assigned.
+   */
+  form?: FormData;
   /**
    * Take the instrumentation back off, leaving plain data properties behind. Must be called
    * once the hooks have finished - see `trackHookWrites`.
@@ -1927,6 +2000,7 @@ function trackHookWrites(options: FormedOptions): HookWrites {
     get: () => body,
     set: (value: FormedOptions['body']) => {
       writes.body = true;
+      writes.form = value instanceof FormData ? copyForm(value) : undefined;
       body = value;
     },
   });
@@ -2000,9 +2074,7 @@ function stripCrossOrigin(options: FormedOptions, before: CrossOriginState, writ
    * they are dropped at all - there is no body left for them to describe, whoever set them.
    */
   if (options.body !== undefined && !writes.body) {
-    options.body = undefined;
-    options.json = undefined;
-    options.form = undefined;
+    replaceBody(options, noBody);
 
     if (!writes.headers.has('content-type')) {
       delete headers['content-type'];
@@ -2012,6 +2084,35 @@ function stripCrossOrigin(options: FormedOptions, before: CrossOriginState, writ
       delete headers['content-length'];
     }
   }
+
+  // A body the hook wrote for the new origin is the request's body now, without the caller's json or form
+  // beside it, which the next send of these options would serialise over it.
+  if (writes.body) {
+    replaceBody(options, {body: options.body});
+  }
+
+  // The credentials recorded for the origin left behind, so nothing fills a half a hook did not name
+  // from them: `o.url = other; o.username = 'b'` took the first url's password along.
+  forgetDerivedCredentials(options);
+
+  /*
+   * And the caller's `username`/`password`, each unless the hook changed it, as the retry's strip clears
+   * them. Left on the options, the next send of them - a retry, a handler's `next` again - found no
+   * header and derived Basic auth from them for the origin the hook had moved to; and a hook changing
+   * only the password had the caller's username paired with it.
+   */
+  if (options.username === before.username) {
+    options.username = undefined;
+  }
+
+  if (options.password === before.password) {
+    options.password = undefined;
+  }
+}
+
+/** Drops the record of what an `authorization` was derived from - see `derivedCredentials`. */
+function forgetDerivedCredentials(options: FormedOptions): void {
+  (options as RetryDepth)[derivedCredentials] = undefined;
 }
 
 function basicAuthorization(username?: string, password?: string): string {
@@ -2069,8 +2170,17 @@ function applyHookCredentials(
     return;
   }
 
-  if (hasCredentials(options.username, options.password)) {
-    options.headers['authorization'] = basicAuthorization(options.username, options.password);
+  // The half the hook left alone may have come from the url's userinfo, which is off the url by now:
+  // `http://:secret@h` with a hook setting `username` is `u:secret`, as in got, not `u:`.
+  const halves = (options as RetryDepth)[derivedCredentials]?.userinfo;
+  const username = options.username ?? halves?.username;
+  const password = options.password ?? halves?.password;
+
+  if (hasCredentials(username, password)) {
+    const authorization = basicAuthorization(username, password);
+
+    options.headers['authorization'] = authorization;
+    (options as RetryDepth)[derivedCredentials] = {authorization, userinfo: halves};
   } else {
     delete options.headers['authorization'];
   }
@@ -2142,6 +2252,98 @@ const crossedOrigin = Symbol('gotlike.crossedOrigin');
 /** The url first asked for, kept once a hook could change `options.url`. Carried the same way. */
 const requestedUrl = Symbol('gotlike.requestedUrl');
 
+/**
+ * The Basic `authorization` `call()` last derived, so a retry handed the request's own header object can
+ * tell it from one a hook wrote there, and the url userinfo it was derived from, if any, so a later
+ * `call()` on the same options - whose url no longer carries it - derives from the same pair. Carried
+ * the same way, one object rather than a property each (see the record in `call()`), and written only
+ * when a header is derived.
+ */
+const derivedCredentials = Symbol('gotlike.derivedCredentials');
+
+type DerivedCredentials = {authorization: string; userinfo: {username?: string; password?: string} | undefined};
+
+/**
+ * The `FormData` `call()` encoded, the stream it encoded it into (which is what `options.body`
+ * holds afterwards), and the `content-type` it generated for it, if the request carried none.
+ * Carried the same way, so `retryWithMergedOptions` can encode the form again - a stream, once
+ * sent, cannot be - and can tell a generated boundary, which names that one encoding and no other,
+ * from a `content-type` someone set.
+ */
+const encodedForm = Symbol('gotlike.encodedForm');
+
+type EncodedForm = {form: FormData; body: Readable; contentType: string | undefined};
+
+/** The record's body as the hooks left it, where a record was taken. */
+function refreshSentBody(options: FormedOptions): void {
+  // `next(undefined)` reaches `call()`'s catch with no options at all. Recorded at all, not recorded as a
+  // body: a request without one records `undefined`, and a body a hook set there is still the one sent.
+  const record = typeof options === 'object' && options !== null ? (options as RetryDepth)[sentRecord] : undefined;
+
+  if (record !== undefined) {
+    record.body = options.body;
+  }
+}
+
+/** A `FormData` with the same entries, a `File` keeping its name. */
+function copyForm(form: FormData): FormData {
+  const copy = new FormData();
+
+  for (const [name, value] of form) {
+    copy.append(name, value);
+  }
+
+  return copy;
+}
+
+/**
+ * Puts the form back where `options.body` still holds the stream `call()` encoded it into, so it is
+ * encoded again rather than sent spent, and says whether the `content-type` generated for that
+ * encoding has to go: its boundary names no other, so it goes for any `FormData` sent next (got
+ * generates it again whatever was written, measured against got 16) and for any other body it would
+ * still label. Clears the record, which `call()` writes afresh when it encodes. Shared by the two
+ * routes that send options a second time, an `afterResponse` retry and a handler calling `next` again.
+ */
+function replayForm(target: FormedOptions, encoded: EncodedForm): boolean {
+  (target as RetryDepth)[encodedForm] = undefined;
+
+  if (target.body === encoded.body) {
+    target.body = encoded.form;
+  }
+
+  return (
+    encoded.contentType !== undefined &&
+    (target.body instanceof FormData || target.headers['content-type'] === encoded.contentType)
+  );
+}
+
+/**
+ * What `call()` sent, on a client with handlers or `afterResponse` hooks - the ones that can send the
+ * same options again. Carried the same way, as one object: see the record in `call()`.
+ */
+const sentRecord = Symbol('gotlike.sentRecord');
+
+type SentRecord = {
+  /**
+   * The body sent - serialised from the json or form, or the caller's own - so a handler that calls `next`
+   * again can be told from one that set a body of its own, and an in-place write after it from one before
+   * it. See `handedOnBody`.
+   */
+  body: RequestOptions['body'];
+  /**
+   * The `content-type` `call()` wrote for that json or form, when the request carried none - not one the
+   * caller set to the same value, which is theirs to keep.
+   */
+  contentType: string | undefined;
+  /**
+   * The `SentRequest` taken before the `afterResponse` hooks, so a direct `retryWithMergedOptions(options,
+   * ...)` judges against it too, rather than against options a caller may have written over.
+   */
+  state: SentRequest | undefined;
+  /** The lowercased header object the dispatch swapped in for one with upper-case names. */
+  folded: FormedOptions['headers'] | undefined;
+};
+
 type RetryDepth = {
   [retryDepth]?: number;
   [skipAfterResponse]?: boolean;
@@ -2149,6 +2351,9 @@ type RetryDepth = {
   [prefixForHandlers]?: string;
   [crossedOrigin]?: boolean;
   [requestedUrl]?: string;
+  [derivedCredentials]?: DerivedCredentials;
+  [encodedForm]?: EncodedForm;
+  [sentRecord]?: SentRecord;
 };
 
 /**
@@ -4654,6 +4859,38 @@ const clientOnlyOptions = new Set<keyof RequestOptions>([
   'mutableDefaults',
 ]);
 
+/** The three ways to give a request its body, at most one of which may be set. */
+const bodyOptions = ['json', 'form', 'body'] as const;
+
+type BodyOptions = Pick<RequestOptions, (typeof bodyOptions)[number]>;
+
+/**
+ * `target`'s body becomes `source`'s, all three options at once, so none of the first one's
+ * survives next to the new one. `call()` resolves `json` -> `form` -> `body`, which is how every
+ * stale one left behind used to win: replaced field by field at each site that swaps a body, a
+ * site that forgot one sent the old body instead of the new.
+ */
+function replaceBody(target: BodyOptions, source: BodyOptions): void {
+  target.json = source.json;
+  target.form = source.form;
+  target.body = source.body;
+}
+
+/**
+ * The `content-type` `call()` adds for a request's `json` or `form` when none is set, or
+ * `undefined` for a raw body, which gets none.
+ */
+function derivedContentType(options: BodyOptions): string | undefined {
+  if (options.json !== undefined) {
+    return 'application/json';
+  }
+
+  return options.form === undefined ? undefined : 'application/x-www-form-urlencoded';
+}
+
+/** For `replaceBody`, to leave a request without one. */
+const noBody: BodyOptions = Object.freeze({});
+
 /**
  * Every option name, as a map rather than a list so `satisfies` can check it against
  * `RequestOptions`. Adding an option to the type without adding it here is a compile error,
@@ -4997,6 +5234,8 @@ function validateOptions(options: RequestOptions & {url?: unknown}, atCreation: 
 
   const {responseType, method, timeout, headers, searchParams, form, prefixUrl, retry, hooks} = options;
 
+  assertOneBody(options);
+
   if (responseType !== undefined && !responseTypes.includes(responseType)) {
     invalid(`\`responseType\` must be one of ${responseTypes.join(', ')}, got \`${String(responseType)}\``);
   }
@@ -5188,7 +5427,8 @@ function validateOptions(options: RequestOptions & {url?: unknown}, atCreation: 
 }
 
 /**
- * `newOptions` without the create/extend-only options it merely carried over from `options`.
+ * `newOptions` without the create/extend-only options and the body it merely carried over from
+ * `options`.
  *
  * got documents `retryWithMergedOptions(response.request.options)` - hand the request's own
  * options back, perhaps spread with a change - and those formed options carry the client's
@@ -5198,8 +5438,22 @@ function validateOptions(options: RequestOptions & {url?: unknown}, atCreation: 
  * *identical* to the one this request already carries says nothing new, so it is dropped before
  * the check; a hook naming a different `hooks` or `retry` still hears that it cannot. Allocates
  * only when there is something to drop.
+ *
+ * The body by the same rule, and for two reasons. The formed options of a `json` or `form` request
+ * carry its serialised `body` beside it (got clears the source, this keeps it), so handing them
+ * back would name two bodies and be refused. And a spread with a new body, `{...options, body}`,
+ * carried the first attempt's `json` along with it, which outranks a `body` in `call()`: the old
+ * json went out again and the hook's body never left the process. got sends the new one, so does
+ * this - the inherited `json` is dropped and the new `body` replaces it, as a body the hook names
+ * always does.
  */
-function withoutInheritedClientOptions<O extends RequestOptions>(newOptions: O, options: FormedOptions): O {
+function withoutInheritedOptions<O extends RequestOptions>(
+  newOptions: O,
+  options: FormedOptions,
+  sent: SentRequest,
+  /** Whether `newOptions` are the request's own options handed back or spread - see `isHandedBack`. */
+  handedBack: boolean,
+): O {
   let result: O | undefined;
 
   for (const key of clientOnlyOptions) {
@@ -5209,7 +5463,264 @@ function withoutInheritedClientOptions<O extends RequestOptions>(newOptions: O, 
     }
   }
 
+  /*
+   * An identical `body` goes when it came in the request's own options handed back or spread, or
+   * beside a `json`/`form` (which it can only have been serialised from, or be a second body to):
+   * neither says anything new. Named on its own - `retry({url: mirror, body: options.body})` - it is
+   * the hook asking for that body, and dropping it as inherited took it off a retry to another
+   * origin, which strips a body nobody named.
+   *
+   * An identical `json`/`form` goes when it came in the request's own options handed back or spread
+   * along with something else - a new body beside it, or the old serialised `body`. In an object of the
+   * hook's own beside a new body it is two bodies, and refused as two. Named on its own, it is the
+   * hook asking for the body to be serialised
+   * again: `retry({json: options.json})` after changing the object in place (a refreshed token in
+   * the payload) has to re-serialise, and drop a `content-length` that described the old bytes, as
+   * it always did.
+   */
+  const carriesBody =
+    (newOptions.json !== undefined && newOptions.json !== sent.json) ||
+    (newOptions.form !== undefined && newOptions.form !== sent.form) ||
+    newOptions.body !== undefined;
+
+  // Against what was sent rather than `options`: a hook writing `options.body` in place and handing the
+  // options back has changed `options` too, and its body read as the one already sent.
+  const beside = newOptions.json !== undefined || newOptions.form !== undefined;
+
+  for (const key of bodyOptions) {
+    if (
+      newOptions[key] !== undefined &&
+      newOptions[key] === sent[key] &&
+      (key === 'body' ? beside || handedBack : handedBack && carriesBody)
+    ) {
+      result ??= {...newOptions};
+      delete result[key];
+    }
+  }
+
+  // The first attempt's query, carried along in a spread that names a new url, is not the hook's: a
+  // new url brings its own (see the retry's `searchParams` rule), and laying the old one over it
+  // dropped `?token=new` off the wire. Only for a url that changed, and against what was sent: a
+  // spread always carries the url, and a query the hook assigned there is its own.
+  const url = (newOptions as {url?: string | URL}).url;
+
+  // Compared by value with the query that was sent, too: `o.searchParams.token = 'new'` changes the
+  // object in place, which identity cannot see. Only here, on a retry, where serialising it is free.
+  if (
+    handedBack &&
+    url !== undefined &&
+    String(url) !== sent.url &&
+    newOptions.searchParams !== undefined &&
+    newOptions.searchParams === sent.searchParams &&
+    wasSent(newOptions.searchParams, sent.url)
+  ) {
+    result ??= {...newOptions};
+    delete result.searchParams;
+  }
+
   return result ?? newOptions;
+}
+
+/**
+ * Whether every parameter of `searchParams` went out on `url` as it stands now. Parameter by parameter
+ * rather than the whole query: a hook signing the url (`options.url.searchParams.set('sig', …)`) adds
+ * parameters of its own beside them, which do not make them changed.
+ */
+function wasSent(searchParams: SearchParams, url: string): boolean {
+  const query = url.indexOf('?');
+  const sent = new URLSearchParams(query === -1 ? '' : url.slice(query + 1));
+  const named = new URLSearchParams(stringifyQuery(searchParams));
+
+  for (const name of new Set(named.keys())) {
+    const values = named.getAll(name);
+    const sentValues = sent.getAll(name);
+
+    if (values.length !== sentValues.length || values.some((value, index) => value !== sentValues[index])) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Whether a retry's options are the request's own, handed back or spread. Every request on a client
+ * with `afterResponse` hooks carries the `sentRecord` symbol as an own property, and a spread copies symbols,
+ * so it marks the shape whatever header object came with it; the request's own header object marks it
+ * for a direct call. Identical values in that shape are the first attempt's, carried along; the same
+ * values named in an object of the hook's own are the hook asking for them.
+ */
+function isHandedBack(newOptions: RequestOptions & {url?: unknown}, options: FormedOptions): boolean {
+  return (
+    Object.hasOwn(newOptions, sentRecord) ||
+    newOptions.headers === options.headers ||
+    // The request's own `URL` object, which only these options carry: the shape on a client that
+    // records nothing (no handlers, no `afterResponse` hooks) and a spread with a header object of its own.
+    // Only there: on a client that records, a spread carries the record, and an object of the hook's own
+    // reusing the `URL` (`retry({url: o.url, body: o.body})`) names what it names - read as handed back,
+    // its body equal to the one sent was dropped as inherited and stripped on another origin.
+    ((options as RetryDepth)[sentRecord] === undefined &&
+      typeof options.url === 'object' &&
+      newOptions.url === options.url)
+  );
+}
+
+/**
+ * The options a handler passed to `next`, left with one body: the one the handler set.
+ *
+ * Handlers get the formed options, which carry the caller's `json` or `form` until `call()`
+ * serialises it, and nothing checked what a handler handed on. So `next({...options, body})` on a
+ * json request carried the caller's `json` along, which outranks `body` in `call()`: the old json
+ * went out and the handler's body never left the process, and the same for a `form`, or for
+ * `options.body = ...` written in place.
+ *
+ * A body is the handler's when it is not the one this handler was handed (`json`, `form`, `body`,
+ * read before it ran) and not the one `call()` sent on an earlier `next` (the record's `body`), which a
+ * handler calling `next` again hands back beside its `json`. One such body replaces the others,
+ * as a body a retry names does. Written in place over a body the caller set, it is a
+ * `ValidationError` instead, because got's setters refuse that write (measured against got 16:
+ * `options.body = 'x'` on a json request throws in the handler). got refuses a spread copy outright,
+ * a documented divergence, so there the handler's body wins. Two new ones are two bodies, as on a
+ * call. Under `validate: false` neither is refused and the precedence decides, as everywhere.
+ *
+ * Costs three reads when one body or none is set, which is every request that handler did not
+ * touch the body of.
+ */
+function handedOnBody(
+  next: FormedOptions,
+  received: FormedOptions,
+  /** What the handler was handed, read before it ran: it may write over `received` in place. */
+  before: {json: unknown; form: unknown; body: unknown; headers: unknown},
+  validate: boolean,
+): FormedOptions {
+  // `next(undefined)` fails in `call()`, as it always has - and so do options without headers, which
+  // the `content-type` handling below would otherwise trip over outside `call()`'s error handling.
+  if (typeof next !== 'object' || next === null || typeof next.headers !== 'object' || next.headers === null) {
+    return next;
+  }
+
+  oneHandedBody(next, received, before.json, before.form, before.body, validate);
+
+  // An earlier `next` sent a `FormData` as a stream, which a second one cannot send again. After the
+  // body is settled, so a json or form the handler swapped in is not given the form back beside it.
+  const encoded = (next as RetryDepth)[encodedForm];
+
+  if (encoded !== undefined && replayForm(next, encoded)) {
+    next.headers = {...next.headers};
+    delete next.headers['content-type'];
+  }
+
+  /*
+   * An earlier `next` has been through `call()`, which wrote a `content-type` for the json or form it
+   * sent. It describes that body, not one the handler has swapped in since - however it swapped it,
+   * clearing the old source included - as on a retry. A copy, so a spread that shares the object
+   * with the earlier request leaves that request's headers alone; handed on in place, these options
+   * are the earlier request's, and so is the change.
+   */
+  // Only in the header object `call()` wrote it into: one the handler built or copied names its own
+  // `content-type`, an explicit `application/json` beside a raw json body included.
+  const derived = (next as RetryDepth)[sentRecord]?.contentType;
+
+  if (
+    derived !== undefined &&
+    // Or the folded copy the dispatch put in its place, when the handler wrote an upper-case name
+    // (`X-Log-Id`): the same object as far as the handler is concerned.
+    (next.headers === before.headers || next.headers === (next as RetryDepth)[sentRecord]?.folded) &&
+    next.headers['content-type'] === derived &&
+    derivedContentType(next) !== derived
+  ) {
+    next.headers = {...next.headers};
+    delete next.headers['content-type'];
+  }
+
+  return next;
+}
+
+/** `handedOnBody`'s reconciliation of the three body options, in place on `next`. */
+function oneHandedBody(
+  next: FormedOptions,
+  received: FormedOptions,
+  json: unknown,
+  form: unknown,
+  body: unknown,
+  validate: boolean,
+): void {
+  const hasJson = next.json !== undefined;
+  const hasForm = next.form !== undefined;
+  // `body: null` is sent as no body, as the one-body check reads it.
+  const hasBody = next.body !== undefined && next.body !== null;
+
+  if (Number(hasJson) + Number(hasForm) + Number(hasBody) < 2) {
+    return;
+  }
+
+  const record = (next as RetryDepth)[sentRecord];
+  const sent = record?.body;
+  const freshJson = hasJson && next.json !== json;
+  const freshForm = hasForm && next.form !== form;
+  const freshBody = hasBody && next.body !== body && next.body !== sent;
+  const fresh = Number(freshJson) + Number(freshForm) + Number(freshBody);
+
+  // Nothing new: a handler calling `next` again, or a request with two bodies under `validate: false`.
+  if (fresh === 0) {
+    return;
+  }
+
+  if (fresh > 1) {
+    if (validate) {
+      assertOneBody(next);
+    }
+
+    return;
+  }
+
+  const kept = freshJson ? 'json' : freshForm ? 'form' : 'body';
+
+  /*
+   * In place, over the caller's body. Not once an earlier `next` has sent these options: their
+   * `json`/`form` has been serialised by then (got clears it at that point), so the write is
+   * the handler changing what the next attempt sends, as a `beforeRequest` hook writing
+   * `options.body` does.
+   */
+  if (next === received && record === undefined) {
+    if (validate) {
+      const other = bodyOptions.find((key) => key !== kept && next[key] !== undefined);
+
+      invalid(
+        `A handler set \`options.${kept}\` while \`options.${String(other)}\` is set. Only one of \`json\`, ` +
+          `\`form\` and \`body\` can be set: set \`options.${String(other)}\` to \`undefined\` first.`,
+      );
+    }
+
+    return;
+  }
+
+  const handed: BodyOptions =
+    kept === 'json' ? {json: next.json} : kept === 'form' ? {form: next.form} : {body: next.body};
+
+  replaceBody(next, handed);
+}
+
+/**
+ * One body per request. `call()` resolves `json` -> `form` -> `body`, so a second one was
+ * dropped without a word and the request went out with whichever came first. got refuses the
+ * pair in its setters (measured against got 16: every pair, per request and on `extend()`). A
+ * client's own is refused too, although it is never sent: the same pair on a call is an error.
+ */
+function assertOneBody(options: BodyOptions): void {
+  const {json, form, body} = options;
+  // `body: null` is sent as no body, so it is not a second one.
+  const hasBody = body !== undefined && body !== null;
+
+  if (hasBody ? json !== undefined || form !== undefined : json !== undefined && form !== undefined) {
+    invalid(
+      `Only one of \`json\`, \`form\` and \`body\` can be set, got ${bodyOptions
+        // The rule the check applies: only `body: null` is no body.
+        .filter((key) => options[key] !== undefined && (key !== 'body' || options[key] !== null))
+        .map((key) => `\`${key}\``)
+        .join(' and ')}`,
+    );
+  }
 }
 
 /**
@@ -5716,17 +6227,7 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
     // sending that body on every request it made, GETs included. Guarded by a flag computed in
     // the constructor, so the usual case costs one boolean test rather than three reads.
     if (this.baseHasBody) {
-      if (options.json === undefined) {
-        formed.json = undefined;
-      }
-
-      if (options.body === undefined) {
-        formed.body = undefined;
-      }
-
-      if (options.form === undefined) {
-        formed.form = undefined;
-      }
+      replaceBody(formed, options);
     }
 
     // Always a fresh object: handlers and `beforeRequest` hooks routinely write to
@@ -5897,7 +6398,25 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
           return this.call(newOptions);
         }
 
-        return handler(newOptions, (nextOptions) => iterateHandlers(nextOptions, index + 1));
+        // The body this handler is handed, so the one it hands on can be told apart - see `handedOnBody`.
+        // Optional, since an earlier handler may have passed nothing, which has to fail in `call()` as a
+        // rejection rather than throw here, out of the request method.
+        const json = newOptions?.json;
+        const form = newOptions?.form;
+        const body = newOptions?.body;
+        const headers = newOptions?.headers;
+
+        return handler(newOptions, (nextOptions) => {
+          let handed;
+
+          try {
+            handed = handedOnBody(nextOptions, newOptions, {json, form, body, headers}, this.validate);
+          } catch (error) {
+            return Promise.reject(error);
+          }
+
+          return iterateHandlers(handed, index + 1);
+        });
       };
 
       // Read once the chain has resolved, not before it starts: a handler may await something
@@ -5950,6 +6469,12 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
     // name since `formOptions` folded them; everyone else skips even the scan.
     if (this.mayRewriteHeaders && hasUnfoldedName(options.headers)) {
       options.headers = lowercaseHeaders(options.headers);
+      // The object the request went out with now, `content-type` and all - see `handedOnBody`.
+      const record = (options as RetryDepth)[sentRecord];
+
+      if (record !== undefined) {
+        record.folded = options.headers;
+      }
     }
 
     // Built first: the deadline consults `attempts.canRetryError` before it aborts, so that an
@@ -6123,6 +6648,12 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
     try {
       // The resolved URL is what hooks and handlers should see and what request signing
       // needs, so write it back before anything gets a look at the options.
+      // Whether a hook moved the request is this call's to find out: a handler calling `next` again with
+      // the same options carried the earlier call's answer. Cleared only where present - see Performance notes.
+      if ((options as RetryDepth)[crossedOrigin] !== undefined) {
+        (options as RetryDepth)[crossedOrigin] = undefined;
+      }
+
       const handed = (options as RetryDepth)[resolvedForHandlers];
 
       if (handed === undefined) {
@@ -6182,20 +6713,51 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
 
       // Serialise up front so `beforeRequest` hooks can read and re-sign `options.body`
       // regardless of whether the caller passed `json` or `body`.
+      /** The `content-type` written here for the json or form, if the request carried none. */
+      let derivedType: string | undefined;
+
       if (options.json !== undefined) {
         options.body = (options.stringifyJson ?? JSON.stringify)(options.json);
 
         // Case-insensitive: undici would otherwise send both a caller's `Content-Type` and
         // the one we add, and the header the server picks is anyone's guess.
         if (!hasHeader(options.headers, 'content-type')) {
-          options.headers['content-type'] = 'application/json';
+          derivedType = 'application/json';
+          options.headers['content-type'] = derivedType;
         }
       } else if (options.form !== undefined) {
         options.body = stringifyQuery(options.form);
 
         if (!hasHeader(options.headers, 'content-type')) {
-          options.headers['content-type'] = 'application/x-www-form-urlencoded';
+          derivedType = 'application/x-www-form-urlencoded';
+          options.headers['content-type'] = derivedType;
         }
+      }
+
+      /*
+       * What was serialised and which `content-type` was written for it, for a handler calling `next`
+       * again and for an `afterResponse` retry - see `handedOnBody` and `retryWithMergedOptions`. Here,
+       * before the hooks, so it is set even if one throws (the body is already beside its source then),
+       * and only on clients that can send these options a second time. The body is read again after
+       * the hooks, which may re-sign it. A fresh record every call, so a spread's stale one never stands,
+       * and one object rather than a property each: every symbol property added to the options is one
+       * more out-of-object property, and past a handful V8 drops the object into dictionary mode -
+       * measured, six of them made every later read of a request's options slow (~600ns a request).
+       */
+      // `length`: a client built or extended with `handlers: []` carries an empty array, which sends nothing twice.
+      if ((options.handlers !== undefined && options.handlers.length > 0) || this.afterResponseHooks !== undefined) {
+        // Kept from an earlier `call()` on these options while its header still stands: a handler calling
+        // `next` again finds the header it wrote, derives nothing, and would otherwise read it as the caller's.
+        const previous = (options as RetryDepth)[sentRecord]?.contentType;
+
+        (options as RetryDepth)[sentRecord] = {
+          body: options.body,
+          contentType:
+            derivedType ??
+            (previous !== undefined && options.headers['content-type'] === previous ? previous : undefined),
+          state: undefined,
+          folded: undefined,
+        };
       }
 
       /*
@@ -6216,18 +6778,48 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
 
       // Explicit options win over the url's own userinfo, as they do in got - setting
       // `username` there overwrites whatever the url carried.
-      const username = options.username ?? userinfo?.username;
-      const password = options.password ?? userinfo?.password;
+      /*
+       * A header an earlier `call()` derived on these options is still standing on a second one - a
+       * handler calling `next` again, or a retry that inherited it. The url's userinfo is off the url by
+       * then, so the halves it gave are taken from the record (`derivedCredentials`) and the credentials
+       * are the same pair as before unless an option changed: `http://:secret@h` with `{username: 'u'}`
+       * is still `u:secret`, and `o.password = 'p2'; next(o)` is `u:p2` rather than the stale header.
+       */
+      const recorded = (options as RetryDepth)[derivedCredentials]?.authorization;
+      const standing = recorded !== undefined && options.headers['authorization'] === recorded;
+      const halves = userinfo ?? (standing ? (options as RetryDepth)[derivedCredentials]?.userinfo : undefined);
+      const username = options.username ?? halves?.username;
+      const password = options.password ?? halves?.password;
 
       // `hasCredentials`, not `!== undefined`: an empty username and password are no
       // credentials at all, and got sends no header for them.
       /** The header derived here, if any, so a hook changing the credentials can replace it. */
-      let derivedAuthorization: string | undefined;
+      let derivedHeader: string | undefined;
 
-      if (hasCredentials(username, password) && !hasHeader(options.headers, 'authorization')) {
-        derivedAuthorization = basicAuthorization(username, password);
-        options.headers['authorization'] = derivedAuthorization;
+      // Over a standing derived header too (above), so new credentials replace it. With none left the
+      // header is left alone: credentials named as `undefined` are not named, as everywhere.
+      if (hasCredentials(username, password) && (standing || !hasHeader(options.headers, 'authorization'))) {
+        derivedHeader = basicAuthorization(username, password);
+        options.headers['authorization'] = derivedHeader;
+        (options as RetryDepth)[derivedCredentials] = {authorization: derivedHeader, userinfo: halves};
       }
+
+      /*
+       * The hooks get a copy of a `FormData`, never the caller's: a hook appending a signature to it
+       * changed the caller's own object, against the rule that the caller's options are never written to -
+       * a form reused for a second call carried the first call's signature into it. The caller's, left as
+       * it was, is also what a replay encodes again (see `encodedForm`): the hooks run again on the replay,
+       * and replaying the form they had already appended to sent the field twice.
+       */
+      const callersForm =
+        this.beforeRequestHooks !== undefined && options.body instanceof FormData ? options.body : undefined;
+
+      if (callersForm !== undefined) {
+        options.body = copyForm(callersForm);
+      }
+
+      /** The form a hook assigned, as assigned - see `HookWrites.form`. */
+      let assignedForm: FormData | undefined;
 
       if (this.beforeRequestHooks) {
         // What the url and the header above were derived from, so a hook that changes either
@@ -6239,6 +6831,10 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
         // Taken before the hooks run because that is the only moment it exists - see
         // `crossOriginState`. One allocation, and only for a client that has hooks.
         const before = crossOriginState(options);
+        // The body's sources as the hooks receive them - see the check after the loop.
+        const jsonBefore = options.json;
+        const formBefore = options.form;
+        const hadBody = options.body !== undefined && options.body !== null;
         // Installed for the same reason and the same audience - see `trackHookWrites`.
         const writes = trackHookWrites(options);
 
@@ -6263,6 +6859,46 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
           // The instrumentation is only needed while the hooks can still write, and `writes` is
           // settled now - so everything below, undici included, reads plain objects again.
           writes.restore();
+          assignedForm = writes.form;
+        }
+
+        /*
+         * `json` and `form` were serialised into `options.body` before the hooks ran, so a hook
+         * assigning either was writing to something already consumed: the original body went out
+         * and nothing said so. got throws on that write (its setters refuse a second body), so this
+         * does too, under the same condition - a body to collide with. On a request without one,
+         * got lets the write stand and sends nothing, and so does this. Compared after the loop
+         * rather than trapped at the write, which costs two reads and no accessors; an in-place
+         * change (`options.json.a = 1`) is still invisible, as the README says. Skipped under
+         * `validate: false`, like every other check on what the caller wrote.
+         */
+        if (this.validate && options.body !== undefined && options.body !== null) {
+          const setJson = options.json !== jsonBefore && options.json !== undefined;
+
+          if (setJson || (options.form !== formBefore && options.form !== undefined)) {
+            invalid(
+              `A \`beforeRequest\` hook set \`options.${setJson ? 'json' : 'form'}\`, which has already been ` +
+                'serialised into `options.body` and would not be sent. Write `options.body` instead.',
+            );
+          }
+        }
+
+        /*
+         * On a request without a body the assignment is ignored, as in got - and it has to stay ignored:
+         * left on the options, a second send of them (an `afterResponse` retry, a handler's `next` again)
+         * serialised it into a body, and the same hook's next assignment was then refused as a second
+         * one. A request that worked on its first attempt failed on its retry, a GET with a json body.
+         */
+        // Only a value the hook set, and only on a request that had no body: a hook that removed the body
+        // and assigned a json in its place meant that json, and reverting it put the caller's back.
+        if (!hadBody && (options.body === undefined || options.body === null)) {
+          if (options.json !== undefined && options.json !== jsonBefore) {
+            options.json = jsonBefore;
+          }
+
+          if (options.form !== undefined && options.form !== formBefore) {
+            options.form = formBefore;
+          }
         }
 
         /*
@@ -6325,6 +6961,11 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
                 rewrittenUserinfo.username,
                 rewrittenUserinfo.password,
               );
+              // Recorded like every derived header, so a retry can tell it from one set explicitly.
+              (options as RetryDepth)[derivedCredentials] = {
+                authorization: options.headers['authorization'],
+                userinfo: rewrittenUserinfo,
+              };
             }
 
             options.url = asUrl(rewrittenUserinfo.url);
@@ -6343,7 +6984,17 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
           }
         }
 
-        applyHookCredentials(options, credentialsBefore, derivedAuthorization, writes);
+        // On a retry the header was derived for the first attempt and inherited, so `derivedHeader` is
+        // unset and the recorded one is what tells it from one set explicitly. Without it, a hook
+        // setting fresh credentials on every attempt had them ignored on the retry.
+        applyHookCredentials(
+          options,
+          credentialsBefore,
+          // The record first: a hook moving the request to a url with userinfo of its own has had a header
+          // derived from that, and the local still holds the old origin's.
+          (options as RetryDepth)[derivedCredentials]?.authorization ?? derivedHeader,
+          writes,
+        );
       }
 
       /*
@@ -6356,22 +7007,45 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
        * `Response` is the encoder node already ships: it produces the multipart bytes and the
        * `content-type` carrying the boundary, which has to be the one that encoding generated.
        * The body goes out as a stream rather than a buffer so a large upload is not
-       * materialised in memory - with the consequence, as in got, that it cannot be replayed
-       * across a redirect or a retry.
+       * materialised in memory - with the consequence, unlike got, that the stream cannot be
+       * replayed across a redirect or undici's own retry. An `afterResponse` retry and a handler
+       * calling `next` again encode the form again instead (`replayForm`).
        *
        * After the hooks, so a hook still sees the `FormData` it was given and can add to it.
+       *
+       * The form, the stream and the `content-type` generated for it are recorded (`encodedForm`):
+       * an `afterResponse` retry encodes the form again rather than sending a consumed stream, and
+       * drops a generated boundary rather than labelling another encoding with it - see
+       * `retryWithMergedOptions`.
        */
       if (options.body instanceof FormData) {
-        const encoded = new Response(options.body);
-        const contentType = encoded.headers.get('content-type');
+        const form = options.body;
+        const encoded = new Response(form);
+        const generated = encoded.headers.get('content-type');
+        let contentType: string | undefined;
 
-        if (contentType !== null && !hasHeader(options.headers, 'content-type')) {
+        if (generated !== null && !hasHeader(options.headers, 'content-type')) {
+          contentType = generated;
           options.headers['content-type'] = contentType;
         }
 
         options.body = Readable.fromWeb(encoded.body as Parameters<typeof Readable.fromWeb>[0]);
+        (options as RetryDepth)[encodedForm] = {
+          // The caller's, untouched by the hooks, whatever they made of the copy - appended to it, or built
+          // a signed `FormData` of their own from it - since they run again on the replay. Not once a hook
+          // has moved the request to another origin: the caller's form was meant for the origin left
+          // behind, and the replay goes where the hook sent it, with the form the hook assigned there, as
+          // it was when assigned (a later append would otherwise be made twice).
+          form: (options as RetryDepth)[crossedOrigin] === true ? (assignedForm ?? form) : (callersForm ?? form),
+          body: options.body,
+          contentType,
+        };
       }
     } catch (error) {
+      // The body as a hook left it before another threw, so a handler sending these options again does
+      // not read a re-signed body as one of its own - the same refresh as after a success, below.
+      refreshSentBody(options);
+
       /*
        * A `ValidationError` passes through untouched, for the reason the `afterResponse` catch
        * below lets one through: it says the caller configured something wrong rather than that a
@@ -6404,6 +7078,10 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
       if (isOneShotBody(options.body)) {
         options.body = toReadableBody(options.body);
       }
+
+      // The body that goes out: a hook may have re-signed the serialised one, or set one where there was
+      // none, and a one-shot body is the stream it was just turned into.
+      refreshSentBody(options);
 
       const body = options.body;
 
@@ -6673,6 +7351,15 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
     // none of them on the retried response; this symbol is how that reaches the retried call.
     if (this.afterResponseHooks && !(options as RetryDepth)[skipAfterResponse]) {
       const hooks = this.afterResponseHooks;
+      // Before a hook can write over the options in place - see `SentRequest`.
+      const sent = sentRequest(url, options);
+
+      // For `retryWithMergedOptions` called directly with these options, after the hooks are done.
+      const record = (options as RetryDepth)[sentRecord];
+
+      if (record !== undefined) {
+        record.state = sent;
+      }
 
       /*
        * The loop has its own try, like the pre-request work above. A hook that throws - or
@@ -6701,7 +7388,7 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
           const returned = await hook(response, (newOptions) => {
             retried = true;
 
-            return this.retryWithMergedOptions<T>(options, newOptions, true, triggerStatusCode, retriesSoFar);
+            return this.retryWithMergedOptions<T>(options, newOptions, true, triggerStatusCode, retriesSoFar, sent);
           });
 
           // The signal has nothing left to act on once the head has been read, and a hook seeing
@@ -7229,7 +7916,66 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
      * response to have counted any.
      */
     retriesSoFar = 0,
+    /**
+     * What the request was sent with, taken before the hooks could write over `options` in place -
+     * see `SentRequest`. Called directly, the one `call()` stored on the options (the record's `state`), which
+     * only a client with `afterResponse` hooks takes; on any other client, `options` as they stand -
+     * so a direct call there after writing into them judges against the writes. Taking it on every
+     * client would put an allocation on every request for a call made only from the hook.
+     */
+    sent: SentRequest = (options as RetryDepth)[sentRecord]?.state ?? sentRequest(String(options.url), options),
   ): Promise<Response<T>> {
+    /*
+     * A url the hook wrote into the request's own options (`o.url = other; retry({...o})`, or
+     * `retry({})` after it) is a url the hook supplied, by the same rule as a body written there.
+     * Read as the url already sent, it skipped every check below that a new url gets - the cross-origin
+     * strip included.
+     */
+    // Decided first, before anything below adds to `newOptions`.
+    const handedBack = isHandedBack(newOptions, options);
+
+    /*
+     * Whether an object of the hook's own names a body. Only that one survives a move to another
+     * origin: a body the hook wrote into the request's options in place and then retried with an
+     * object of its own (`o.body = 'x'; o.url = other; retry({})`) is carried below as a value, and
+     * goes with everything else the object does not name - as in got, whose merge strips whatever
+     * the object passed does not name. Handed back, it is whether the body changed (see below).
+     */
+    const objectNamesBody =
+      !handedBack && (newOptions.json !== undefined || newOptions.form !== undefined || newOptions.body !== undefined);
+
+    /*
+     * What the hook wrote into the request's own options is carried into the retry however it then
+     * calls it - with those options, or with an object of its own (`o.url = other; retry({headers})`).
+     * Read as what was already sent, a url skipped every check a new url gets, the cross-origin strip
+     * included, and a body (`o.body = 'raw'`) lost to the inherited json that `call()` serialised over
+     * it. Only the fields that changed, and a body only when the hook named none of its own. Carried
+     * as values: on another origin only what the object names counts as the hook's, as in got.
+     */
+    if (newOptions.url === undefined && String(options.url) !== sent.url) {
+      newOptions = {...newOptions, url: options.url};
+    }
+
+    // Whatever object the hook passed: the request's own options and a spread of them carry these fields
+    // already, so nothing is added there, and one that only reuses their header object or `URL` gets them.
+    if (newOptions.json === undefined && newOptions.form === undefined && newOptions.body === undefined) {
+      for (const key of bodyOptions) {
+        if (options[key] !== undefined && options[key] !== sent[key]) {
+          newOptions = {...newOptions, [key]: options[key]};
+        }
+      }
+    }
+
+    // And credentials written there (`o.username = 'u2'`), each unless the hook named its own: read as
+    // the first attempt's, a retry to another origin cleared them, where `retry(o)` sent them.
+    {
+      for (const key of ['username', 'password'] as const) {
+        if (newOptions[key] === undefined && options[key] !== undefined && options[key] !== sent[key]) {
+          newOptions = {...newOptions, [key]: options[key]};
+        }
+      }
+    }
+
     /*
      * The hook's options get the same check a per-call options object gets, because this is the
      * one route into `call()` that does not go through `formOptions` - so nothing validated them
@@ -7241,7 +7987,7 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
      * `formOptions` gates its own - and through the same `validateRequest`, so the two cannot
      * drift the way they had over `followRedirect`.
      */
-    newOptions = withoutInheritedClientOptions(newOptions, options);
+    newOptions = withoutInheritedOptions(newOptions, options, sent, handedBack);
 
     if (this.validate) {
       validateRequest(newOptions, this.followsRedirects, true);
@@ -7299,7 +8045,44 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
     // itself? A header the hook set is the hook saying what the retry should carry, and wins
     // over anything inherited from the first attempt. It was spelled out six times, which is
     // six places to write `||` where `&&` was meant and silently keep a stale credential.
-    const hookSet = (name: string): boolean => newOptions.headers !== undefined && hasHeader(newOptions.headers, name);
+    //
+    // The request's own header object handed back - `retry({...response.request.options, ...})`,
+    // got's documented pattern - names nothing: every header in it is the first attempt's, including
+    // the `content-type` `call()` wrote for the old body and the `authorization` meant for the old
+    // origin. Counted as hook-set, those went out with a new body and to a new origin; got drops
+    // both (measured against got 16). The same identity rule `withoutInheritedOptions` applies.
+    const ownHeaders = newOptions.headers === options.headers;
+    const hookSet = (name: string): boolean =>
+      !ownHeaders && newOptions.headers !== undefined && hasHeader(newOptions.headers, name);
+
+    /*
+     * `hookSet` for the handed-back shape (`isHandedBack`): the request's own header object, or a copy
+     * of it in a spread (`headers: {...o.headers, x}`), names every header the first attempt carried.
+     * There a header is the hook's only when it differs from `inherited` - the value sent, or the one
+     * gotlike derived itself. Every header decision below goes through this, so the three shapes
+     * (own object, copy, fresh object) cannot drift apart header by header.
+     */
+    // In an object of the hook's own, only what it names: a header written into the request's options
+    // in place is merged in as a value, and on another origin goes with everything else, as in got.
+    const named = (name: string, inherited: unknown): boolean =>
+      handedBack
+        ? (ownHeaders || hookSet(name)) &&
+          merged.headers[name] !== undefined &&
+          !sameHeaderValue(merged.headers[name], inherited)
+        : hookSet(name);
+
+    /** Whether the body survives a move to another origin - see `objectNamesBody`. */
+    const bodyNamed = handedBack
+      ? newOptions.json !== undefined || newOptions.form !== undefined || newOptions.body !== undefined
+      : objectNamesBody;
+
+    /** The `content-type` gotlike wrote for the body sent, as opposed to one the caller or a hook set. */
+    const derivedType =
+      // A client that records nothing (a direct call; no handlers, no `afterResponse` hooks): the type
+      // `call()` would have derived for what was sent is the nearest answer.
+      (options as RetryDepth)[sentRecord] === undefined
+        ? derivedContentType(sent)
+        : (options as RetryDepth)[sentRecord]?.contentType;
 
     /*
      * A `url` the hook supplies brings its own query, and the first attempt's `searchParams` do
@@ -7354,13 +8137,50 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
       // `String`, as `resolveUrl` does: a `URL` keeps its userinfo in `href`.
       this.parseUserinfo && newOptions.url !== undefined ? splitUserinfo(String(newOptions.url)) : undefined;
 
+    // On the request's own header object an `authorization` is still the hook's when it is not the
+    // one `call()` derived from the credentials: a hook answering a Digest challenge writes it there
+    // and hands the object back, with the first attempt's `username`/`password` riding along in the
+    // spread. Read as inherited, it was deleted and Basic auth derived back over it. Compared with
+    // the recorded value rather than the credentials, because a hook may also change those on the
+    // very same options object, where old and new are one value.
+    // The same in a copy of that object in a spread: the derived header copied along is not the hook's.
+    /*
+     * In an object of the hook's own, any `authorization` that is not the derived one is explicit -
+     * the caller's, or one the hook wrote in place - and explicit beats credentials, as in got: an
+     * `authorization` header is sent as it is, and Basic auth is only ever derived where there is
+     * none. One the object names is explicit whatever its value, a copy of the derived one included,
+     * and the record goes so `call()` does not derive over it either.
+     */
+    const derivedAuthorization = (options as RetryDepth)[derivedCredentials]?.authorization;
+    const authorizationSet =
+      hookSet('authorization') ||
+      (merged.headers['authorization'] !== undefined &&
+        !sameHeaderValue(merged.headers['authorization'], derivedAuthorization));
+
+    if (hookSet('authorization')) {
+      forgetDerivedCredentials(merged);
+    }
+
     if (
       (newOptions.username !== undefined ||
         newOptions.password !== undefined ||
         hasCredentials(retryUserinfo?.username, retryUserinfo?.password)) &&
-      !hookSet('authorization')
+      !authorizationSet
     ) {
       delete merged.headers['authorization'];
+
+      /*
+       * The url's userinfo is off the url by now, so a half the hook did not name came from there and is
+       * nowhere else: `retry({password: 'new'})` after `http://u:p@h` went out as `:new`, where got sends
+       * `u:new`. Not for a url the hook named, which brings its own userinfo or keeps the options'.
+       */
+      const halves = (options as RetryDepth)[derivedCredentials]?.userinfo;
+
+      // A spread carries the url already sent, which is not a new one.
+      if (halves !== undefined && (newOptions.url === undefined || String(newOptions.url) === sent.url)) {
+        merged.username ??= halves.username;
+        merged.password ??= halves.password;
+      }
     }
 
     /*
@@ -7371,29 +8191,23 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
      * same mutual exclusion to the client defaults; this is the same rule for the same reason.
      */
     if (newOptions.json !== undefined || newOptions.body !== undefined || newOptions.form !== undefined) {
-      if (newOptions.json === undefined) {
-        merged.json = undefined;
-      }
+      replaceBody(merged, newOptions);
 
-      if (newOptions.body === undefined) {
-        merged.body = undefined;
-      }
+      /*
+       * The `content-type` gotlike derived for the old body goes with it, and `call()` derives one for
+       * the new body - a json-then-form retry used to go out as a form labelled `application/json`. Any
+       * other is kept, as got keeps an explicit one for a body of any kind: the caller's (it never equals
+       * the recorded derived type, which is only written where the caller set none), one the hook wrote
+       * in place, and one the hook's own object names, a copy of the old header object included
+       * (measured: `retry({form, headers: {...o.headers}})` sends the form as `application/json`). On the
+       * request's own header object handed back, which names nothing, the same comparison with the
+       * derived type decides.
+       */
+      const contentTypeSet =
+        hookSet('content-type') ||
+        (merged.headers['content-type'] !== undefined && merged.headers['content-type'] !== derivedType);
 
-      if (newOptions.form === undefined) {
-        merged.form = undefined;
-      }
-
-      // The first attempt's `content-type` described the body being replaced, and `call()`
-      // only sets one when none is present - so a json-then-form retry went out as a form
-      // body labelled `application/json`. Dropped unless the hook named one itself.
-      // A body of the same kind is described by what the first attempt said: `application/vnd.api+json`
-      // is still right for another json body, and `body` never derives a type to compare against.
-      const sameKind =
-        (newOptions.json !== undefined && options.json !== undefined) ||
-        (newOptions.form !== undefined && options.form !== undefined) ||
-        (newOptions.body !== undefined && options.json === undefined && options.form === undefined);
-
-      if (!hookSet('content-type') && !sameKind) {
+      if (!contentTypeSet) {
         delete merged.headers['content-type'];
       }
 
@@ -7405,9 +8219,17 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
       // cause was a header left over from the previous attempt. Dropping it lets undici
       // derive the length from the new body, which is what it does for every request that
       // does not name one.
-      if (!hookSet('content-length')) {
+      if (!named('content-length', sent['content-length'])) {
         delete merged.headers['content-length'];
       }
+    } else if (
+      (merged.json !== undefined || merged.form !== undefined) &&
+      !named('content-length', sent['content-length'])
+    ) {
+      // Naming no body, the json or form is serialised again - and a hook may have changed it in place
+      // (`o.json.token = 'newer'; retry(o)`), so a `content-length` the caller set for the old bytes
+      // failed the dispatch the same way.
+      delete merged.headers['content-length'];
     }
 
     /*
@@ -7434,35 +8256,65 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
     if (newOptions.url !== undefined) {
       const next = this.resolveUrl({...merged, url: newOptions.url, prefixUrl: retryPrefixUrl});
 
-      if (!sameOrigin(String(options.url), next)) {
+      /*
+       * Against the url the request was sent to, not `options.url`: a hook that wrote the new url
+       * into the request's own options has changed both, and the two compared as one origin - so
+       * `o.url = other; retry(o)` took the caller's `authorization` and credentials to `other`.
+       *
+       * On the request's own header object (`ownHeaders`), a credential header the hook wrote there
+       * still counts as its own when it differs from the one sent, and `username`/`password` handed
+       * back unchanged count as not named. got tracks those writes and also keeps a value written
+       * there unchanged; compared by value, that one is stripped here, failing towards not sending
+       * a credential rather than towards sending it.
+       */
+      if (!sameOrigin(sent.url, next)) {
         for (const name of crossOriginHeaders) {
-          if (!hookSet(name)) {
+          if (!named(name, sent[name])) {
             delete merged.headers[name];
           }
         }
 
-        if (newOptions.username === undefined) {
+        // Nor may a half recorded from the first url's userinfo fill one in on the new origin.
+        forgetDerivedCredentials(merged);
+
+        // Each on its own: handing back a new username beside the old password took that password
+        // to the new origin.
+        if (newOptions.username === undefined || (handedBack && newOptions.username === sent.username)) {
           merged.username = undefined;
         }
 
-        if (newOptions.password === undefined) {
+        if (newOptions.password === undefined || (handedBack && newOptions.password === sent.password)) {
           merged.password = undefined;
         }
 
-        if (newOptions.json === undefined && newOptions.body === undefined && newOptions.form === undefined) {
-          merged.body = undefined;
-          merged.json = undefined;
-          merged.form = undefined;
-
-          if (!hookSet('content-type')) {
-            delete merged.headers['content-type'];
-          }
-
-          if (!hookSet('content-length')) {
-            delete merged.headers['content-length'];
-          }
+        // A body nothing named for the new origin goes, and its headers with it whoever set them: with no
+        // body there is nothing for a `content-type` or `content-length` to describe, as got's `clearBody`.
+        if (!bodyNamed) {
+          replaceBody(merged, noBody);
+          delete merged.headers['content-type'];
+          delete merged.headers['content-length'];
         }
       }
+    }
+
+    /*
+     * A `FormData` is sent as a stream `call()` encodes it into, and that stream is what the first
+     * attempt's `options.body` holds. A retry naming no body - `retry({headers})`, a token refresh -
+     * sent the consumed stream again and failed with `The body stream has already been consumed`;
+     * got 16 encodes the form again (measured, and got's `post.ts › formdata retry`). So does this.
+     *
+     * The `content-type` generated for the first encoding names that encoding's boundary, which
+     * another `FormData` does not share. It was kept for a new `FormData` - by the same-kind rule above,
+     * or as the hook's own on the handed-back header object - and the server could not find a
+     * single part. got generates the header again for any `FormData` once it generated the first,
+     * whatever the hook wrote (measured against got 16), and drops it for any other body; so does
+     * this. A `content-type` the caller set on the first attempt was not generated and is kept, as
+     * got keeps it. The record goes either way, since `call()` writes a fresh one if it encodes.
+     */
+    const encoded = (options as RetryDepth)[encodedForm];
+
+    if (encoded !== undefined && replayForm(merged, encoded)) {
+      delete merged.headers['content-type'];
     }
 
     // Always a fresh object, for the same reason `headers` is: without it the retry shares
@@ -7480,6 +8332,27 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
       merged.prefixUrl = retryPrefixUrl;
     }
     (merged as RetryDepth)[retryDepth] = depth;
+    /*
+     * What the first attempt sent says nothing about this one; `call()` takes its own. A new record, never
+     * the first attempt's (the spread shares it), carrying only the `content-type` gotlike derived, while
+     * the header it names stands and the hook named none: the retried `call()` finds it set, derives
+     * nothing, and would otherwise read gotlike's own header as the caller's - or, carried regardless, an
+     * explicit one equal to it as derived again.
+     */
+    const recordedType = (options as RetryDepth)[sentRecord]?.contentType;
+
+    // Whether a hook moved this attempt to another origin is the retried `call()`'s to find out again (and
+    // `call()` clears it itself). Written only where present: an added symbol costs - see Performance notes.
+    if ((merged as RetryDepth)[crossedOrigin] !== undefined) {
+      (merged as RetryDepth)[crossedOrigin] = undefined;
+    }
+    (merged as RetryDepth)[sentRecord] = {
+      body: undefined,
+      contentType:
+        !hookSet('content-type') && merged.headers['content-type'] === recordedType ? recordedType : undefined,
+      state: undefined,
+      folded: undefined,
+    };
 
     if (fromHook) {
       // The retried request runs no `afterResponse` hooks - so a refresh hook doesn't see its
@@ -7645,6 +8518,16 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
       handlers: concatHooks(base?.handlers, options.handlers),
       hooks: mergeHooks(base?.hooks, options.hooks),
     };
+
+    /*
+     * An extension naming a body replaces the parent's rather than joining it. A client's body is
+     * never sent, but the constructor validates the merged options, and `json` from the parent
+     * beside the extension's `body` is two of them - so `extend({json}).extend({body})`, which got
+     * accepts, was refused. got keeps no body on a client at all; replacing it is the nearest rule.
+     */
+    if (options.json !== undefined || options.form !== undefined || options.body !== undefined) {
+      replaceBody(childOptions, options);
+    }
 
     const child = new Gotlike<MergeClientOptions<O, E>>(childOptions as MergeClientOptions<O, E>);
 

@@ -4,6 +4,141 @@ All notable changes to this project are documented here. This project adheres to
 [semantic versioning](https://semver.org/spec/v2.0.0.html); while the major version is `0`, a
 minor bump is where breaking changes land.
 
+## Unreleased
+
+### Breaking
+
+- **Only one of `json`, `form` and `body` can be set.** Two is a `ValidationError`, on a request, a client,
+  `extend()` and `retryWithMergedOptions`, as got refuses them. The second one used to be dropped without a word:
+  `json` won over `form`, and `form` over `body`. `body: null` counts as no body. An `extend()` naming a body
+  replaces the parent's, so `extend({json}).extend({body})` still builds, as in got.
+- **A `beforeRequest` hook assigning `options.json` or `options.form` is a `ValidationError`** when the request has
+  a body, as got's setters refuse it. Both had already been serialised into `options.body`, so the assignment was
+  silently not sent; write `options.body` instead. On a request without a body the assignment is still ignored, as
+  in got.
+
+- **A handler writing a second body in place is a `ValidationError`**: `options.body = 'x'` while `options.json`
+  is set, and the same for any pair, as got's setters refuse it. Where the handler's body ranked lower it used to be
+  dropped without a word; where it ranked higher (`options.json` written on a `form` or `body` request) it used to be
+  sent, and is refused now too, as in got: clear the caller's body first. Not once an earlier `next` has sent those
+  options, whose `json` is serialised by then.
+
+Under `validate: false` none of these checks runs on a request, a hook, a handler or a retry, and the old behaviour
+stands; a client's own options are validated when it is built either way, as every client option is.
+
+### Changed
+
+- **An explicit `authorization` beats new credentials on a retry**, as in got: `retry({username})` used to replace
+  the caller's `Bearer` header, or one a hook wrote, with Basic auth. Only the header gotlike derived from the old
+  credentials is replaced now. A copy of the request's header object handed back with new credentials keeps the
+  copied header too, as got's tracked header assignment does.
+- **A retry keeps the caller's `content-type` for a new body of any kind**, as got does. It used to be dropped when
+  the body changed kind (`json` to `form`); only the one gotlike derived goes now.
+- **A retry to another origin with no body named drops `content-type` and `content-length` with the body**, whoever
+  set them, as got's `clearBody` does - a header object of the hook's own naming one included.
+
+### Fixed
+
+- **A retry spreading the request's own options with a new body sends that body, labelled for it.**
+  `retryWithMergedOptions({...response.request.options, body})` after a `json` request carried the first attempt's
+  `json` along, which outranks `body`, so the old json went out again; a new `form` was lost the same way. A `json`,
+  `form` or `body` identical to the first attempt's now counts as not passed when it comes with another body, as an
+  inherited `hooks` or `retry` already did. A `json` object named on its own is still serialised again, so a payload
+  changed in place goes out changed.
+- **A retry handing back the request's own header object no longer counts those headers as its own.** The spread
+  above carries the first attempt's headers, so its `content-type` went out with the new body (a form labelled
+  `application/json`), and a spread to another origin took the `authorization`, `cookie` and other credentials, the
+  body and its `content-type` with it. They are dropped now, as got drops them. What the hook writes into that object
+  still counts, as in got: an `authorization` other than the Basic one derived from the credentials (a Digest answer
+  is no longer replaced with Basic auth), and a `content-type` other than the one derived for the old body. New
+  credentials set on the handed-back options are used, also across origins. A header object of the hook's own is
+  unaffected.
+
+- **A body a handler passes to `next` is the one sent.** `next({...options, body})` on a `json` request carried the
+  caller's `json` along, which outranks `body`, so the caller's json went out instead; a `form` was lost the same
+  way. The handler's body now replaces the one it was handed, and a `content-type` derived for the old body goes
+  with it when the handler calls `next` a second time.
+- **A retry with a `FormData` body no longer sends a stale multipart boundary.** The first attempt's generated
+  `content-type` was kept for a new `FormData`, so its boundary did not match the body and the server found no
+  parts; after a `FormData` request, a retry with a json or raw body was still labelled `multipart/form-data`. Every
+  `FormData` a retry sends now gets the header generated for its own encoding, and a generated one is dropped for
+  any other body, as in got. A `content-type` the caller set is kept, as in got.
+- **A retry naming no body re-encodes a `FormData`** instead of failing with
+  `The body stream has already been consumed`, as got does. One of got's tests that was expected to fail passes now.
+
+- **A retry written into `response.request.options` no longer takes the caller's credentials to another origin.**
+  `o.url = other; retry(o)`, as got documents it, compared the new url with itself, so the caller's
+  `authorization`, Basic auth from their credentials and the body went to `other`; `retry({})` after the same write
+  skipped the check altogether. The retry now compares with what the first attempt was sent with. A credential header
+  written there that differs from the one sent is still the hook's, and changed credentials are used, as in got; one
+  written there unchanged, or a body changed in place, is stripped, where got keeps it. Three of got's tests that
+  passed only because nothing was stripped there now fail, and are listed as that divergence; six more of its
+  cross-origin retry tests pass.
+- **A body written into `response.request.options` is sent.** `o.body = 'x'; retry(o)` after a `json` request sent
+  the old json again. A body named on its own that equals the one sent (`retry({url: mirror, body: o.body})`) is no
+  longer dropped as inherited, which sent a retry to another origin without it. A `content-type` the caller set is
+  kept when a retry's body changes kind, even when it equals the one gotlike would derive; only one gotlike wrote
+  goes.
+- **A spread of the request's options with a header object of the hook's own is still the request's own options.**
+  `retry({...o, url: other, headers: {...}})` took a raw body and Basic auth from unchanged credentials to `other`
+  (and, with a copy of the old header object, its `authorization`, cookies and a `content-length` for the old body),
+  credentials changed beside such a copy were ignored, a changed username took the unchanged password
+  along to `other` (got sends only the username),
+  and `retry({...o, url: 'https://h/p?token=new'})` put the first attempt's `searchParams` over the new url's query.
+- **A json changed in place and handed back drops a `content-length` the caller set** for the old bytes, which
+  failed the dispatch with a length mismatch.
+- **A handler changing `username`/`password` and calling `next` again sends the new credentials**, rather than the
+  Basic header derived on the first call, and the half of a pair that came from the url's userinfo is kept.
+- **`beforeRequest` hooks get a copy of a `FormData` body**, so the caller's form is never changed: one reused for a
+  second call carried the first call's appended signature into it. A replay encodes the caller's form, which the
+  hooks then sign again, rather than repeating the field - or, after a hook moved the request to another origin,
+  the form the hook assigned there, never the caller's.
+- **What a hook writes into `response.request.options` is sent when it retries with an object of its own**: a body
+  written there (`o.body = 'raw'; retry({headers})` sent the old json) and credentials. On another origin only what
+  that object names survives, as in got, so a header or body written in place goes with the caller's; this used to
+  keep a credential header written there beside a url written there, which sent more to the new origin than got.
+- **A `beforeRequest` hook naming one half of the credentials keeps the other half from the url's userinfo**, as
+  got does: `http://:secret@h` with `options.username = 'u'` sends `u:secret`, not `u:` - on the same origin only.
+- **A `beforeRequest` hook moving the request to another origin clears the caller's `username`/`password` it did
+  not change**, as a retry to another origin does. A retry of those options, or a handler's `next` again, sent
+  Basic auth derived from them to the new origin; a hook changing only the password had the caller's username
+  paired with it (got sends only the password).
+- **A body a `beforeRequest` hook writes while moving the request to another origin replaces the caller's `json` or
+  `form`**, which a retry of those options, or a handler's `next` again, serialised over it for the new origin.
+- **A `json` or `form` a `beforeRequest` hook assigns on a request without a body stays ignored on a retry or a
+  handler's second `next`.** It was left on the options, serialised into the retry's body, and the hook's next
+  assignment refused as a second body.
+- **A retry naming the request's `json` beside a new body in an object of its own is refused as two bodies**, as the
+  one-body rule says, rather than the json being dropped.
+- **`retry({password})` after a url carrying `user:pass` keeps the url's username**, as got does.
+- **A multi-valued credential header no longer survives a retry to another origin.** A `cookie` array handed back
+  untouched read as one the hook had written, because the merge copies arrays.
+- **New credentials on a retry replace Basic auth derived from a url a `beforeRequest` hook wrote**, which was not
+  recorded as derived and so read as set explicitly.
+- **A `beforeRequest` hook's credentials reach an `afterResponse` retry.** The header derived for the first attempt
+  was inherited and read as explicit, so a hook setting `options.username` on every attempt had it ignored.
+- **A handler calling `next` again on a `FormData` request** sends the form again instead of failing with
+  `The body stream has already been consumed`, as in got.
+
+- **An object of the hook's own that reuses the request's `URL` names what it names.** `retry({url: o.url, body:
+  o.body, ...})` after moving `o.url` in place was read as the request's options handed back, so a body and
+  credentials equal to the first attempt's were dropped as inherited and the new origin got an empty, anonymous
+  request.
+
+Every rule above for `afterResponse` retries is now checked by a generated test that runs each case through got 16
+and gotlike and compares the wire (`src/parity/retry-property.spec.ts`): the first request's credentials and body,
+nine ways of handing the retry over, and what the hook changes. Four differences are pinned there with the value
+each side sends, and in the README.
+
+Per-request cost, measured in separate interleaved processes against a null dispatcher (medians of 8): `formOptions`,
+where the one-body check runs, at 139.0ns against 137.4ns before, and a whole POST through a client with a
+`beforeRequest` hook at 5584ns against 5586ns, within noise. The handler, `FormData` and retry fixes on top of
+that, measured the same way (12 runs each, medians, fastest run in brackets): `formOptions` at 111.5ns against
+112.1ns (108.8 against 110.0), a json POST through a client with a handler at 3289ns against 3211ns (3173 against
+3147), and one with a handler and an `afterResponse` hook at 3472ns against 3399ns (3415 against 3317). The last is
+the snapshot of what a request was sent with, taken before the `afterResponse` hooks can write over it, plus one
+small record object: ~75-100ns, about 0.15% of a real request.
+
 ## 0.12.3 - 2026-12-03
 
 ### Fixed
