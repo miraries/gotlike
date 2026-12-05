@@ -1,6 +1,6 @@
 {
   "name": "gotlike",
-  "version": "0.12.3",
+  "version": "0.13.0",
   "description": "Barebones got-like undici-based http client for node.js",
   "keywords": [
     "undici",
