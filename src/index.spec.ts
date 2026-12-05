@@ -883,7 +883,8 @@ test('a TimeoutError names the bound it exceeded in event, as got’s does', asy
     rows.map(async ([options, event]) => {
       const error = await failure(client.get('http://localhost:3000/timeout', options));
 
-      assert.strictEqual((error as TimeoutError).event, event);
+      assert.ok(error instanceof TimeoutError);
+      assert.strictEqual(error.event, event);
     }),
   );
 
@@ -8427,7 +8428,9 @@ test('a stream failure carries the response exactly when one had arrived', async
   const expected: string[] = [];
 
   for (const {label, failed, statusCode} of rows) {
-    const error = (await failed()) as RequestError;
+    const error = await failed();
+
+    assert.ok(error instanceof RequestError);
 
     actual.push(`${label}: ${error.response === undefined ? 'no response' : `response ${error.response.statusCode}`}`);
     expected.push(`${label}: ${statusCode === undefined ? 'no response' : `response ${statusCode}`}`);
@@ -12063,23 +12066,35 @@ test('https options are refused where they cannot apply', async () => {
 
 /** A throwaway server for what the shared one has no route for: a second origin, a canned reply. */
 async function withServer<T>(handler: http.RequestListener, run: (origin: string) => Promise<T>): Promise<T> {
-  const server = http.createServer(handler);
+  const throwaway = http.createServer(handler);
 
-  server.listen(0);
-  await once(server, 'listening');
+  throwaway.listen(0);
+  await once(throwaway, 'listening');
 
   try {
-    return await run(`http://localhost:${(server.address() as {port: number}).port}`);
+    return await run(`http://localhost:${(throwaway.address() as {port: number}).port}`);
   } finally {
-    server.closeAllConnections();
-    server.close();
+    throwaway.closeAllConnections();
+    throwaway.close();
   }
 }
 
+/**
+ * An async request listener, as node's `http` takes only a sync one: a rejection destroys the response,
+ * so the test fails on the request rather than on an unhandled rejection.
+ */
+function asyncListener(
+  listener: (request: http.IncomingMessage, response: http.ServerResponse) => Promise<void>,
+): http.RequestListener {
+  return (request, response) => {
+    listener(request, response).catch((error: unknown) => response.destroy(error as Error));
+  };
+}
+
 /** Answers each request with what arrived, as json. */
-const echoRequest: http.RequestListener = async (request, response) => {
+const echoRequest = asyncListener(async (request, response) => {
   response.end(JSON.stringify({method: request.method, body: await text(request), headers: request.headers}));
-};
+});
 
 type Echoed = {method: string; body: string; headers: Record<string, string | undefined>};
 
@@ -12167,10 +12182,10 @@ test('a one-shot body is not retried', async () => {
 
   for (const [shape, body] of shapes) {
     const received: string[] = [];
-    const handler: http.RequestListener = async (request, response) => {
+    const handler = asyncListener(async (request, response) => {
       received.push(await text(request));
       response.writeHead(503).end();
-    };
+    });
 
     await withServer(handler, async (origin) => {
       const retrying = createClient({retry: {limit: 2, backoffLimit: 10}, throwHttpErrors: false});
@@ -12184,10 +12199,10 @@ test('a one-shot body is not retried', async () => {
 
 test('a body that can be read again is still retried', async () => {
   const received: string[] = [];
-  const handler: http.RequestListener = async (request, response) => {
+  const handler = asyncListener(async (request, response) => {
     received.push(await text(request));
     response.writeHead(received.length === 1 ? 503 : 200).end();
-  };
+  });
 
   await withServer(handler, async (origin) => {
     const retrying = createClient({retry: {limit: 2, backoffLimit: 10}});
@@ -12200,11 +12215,11 @@ test('a body that can be read again is still retried', async () => {
 // undici followed these with an empty body, or hung if the 3xx arrived mid-upload.
 test('a one-shot body is not followed across a redirect that resends it', async () => {
   const hits: string[] = [];
-  const handler: http.RequestListener = async (request, response) => {
+  const handler = asyncListener(async (request, response) => {
     hits.push(request.url!);
     await text(request);
     response.writeHead(307, {location: '/to'}).end();
-  };
+  });
 
   await withServer(handler, async (origin) => {
     const following = createClient({followRedirect: true});
@@ -12313,6 +12328,7 @@ test('a parseJson throwing a non-Error is still a ParseError that names it', asy
     const parsing = client.extend({
       responseType: 'json',
       parseJson: () => {
+        // oxlint-disable-next-line typescript/only-throw-error -- a non-Error throw is the case under test
         throw thrown;
       },
     });
@@ -12602,6 +12618,7 @@ test('a parseJson throwing a plain object keeps it as the cause', async () => {
     const parsing = client.extend({
       responseType: 'json',
       parseJson: () => {
+        // oxlint-disable-next-line typescript/only-throw-error -- a non-Error throw is the case under test
         throw thrown;
       },
     });
@@ -12818,7 +12835,7 @@ test('piping a failing stream closes a proxy’s response, unless a listener ans
 
   await withServer(upstream, async (origin) => {
     for (const answered of [false, true]) {
-      const proxy: http.RequestListener = async (_request, response) => {
+      const proxy = asyncListener(async (_request, response) => {
         const stream = await client.stream(origin);
 
         stream.on('error', () => {
@@ -12827,7 +12844,7 @@ test('piping a failing stream closes a proxy’s response, unless a listener ans
           }
         });
         stream.pipe(response);
-      };
+      });
 
       await withServer(proxy, async (proxied) => {
         if (answered) {
@@ -12928,6 +12945,7 @@ test('a failing one-shot source is an UploadError, a refused connection is not',
     const source = (async function* () {
       yield 'part';
 
+      // oxlint-disable-next-line typescript/only-throw-error -- a non-Error throw is the case under test
       throw thrown;
     })();
     const error = await failure(client.post('http://localhost:3000/echo', {body: source as never}));
@@ -13134,13 +13152,13 @@ test('an upload stream whose source failed before the dispatch fails rather than
   };
 
   await withServer(handler, async (origin) => {
-    const failure = new Error('source failed');
+    const sourceError = new Error('source failed');
     const body = new Readable({read() {}});
     const uploading = createClient({
       hooks: {
         beforeRequest: [
           async () => {
-            body.destroy(failure);
+            body.destroy(sourceError);
             await sleep(5);
           },
         ],
@@ -13153,7 +13171,7 @@ test('an upload stream whose source failed before the dispatch fails rather than
     const [error] = (await once(stream, 'error')) as [RequestError];
 
     assert.strictEqual(error.name, 'UploadError');
-    assert.strictEqual(error.cause, failure);
+    assert.strictEqual(error.cause, sourceError);
   });
 });
 

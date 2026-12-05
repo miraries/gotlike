@@ -357,7 +357,7 @@ function feedPastCaller(duplex: Duplex): Writable {
 function discardWrites(duplex: Duplex): void {
   const done = (callback: unknown) => {
     if (typeof callback === 'function') {
-      process.nextTick(callback as () => void);
+      process.nextTick(callback);
     }
   };
 
@@ -755,7 +755,7 @@ class GotlikeRedirectHandler extends RedirectHandler {
       headers.location !== undefined &&
       redirectStatuses.has(statusCode)
     ) {
-      nextHop(self, redirects, headers.location as string);
+      nextHop(self, redirects, headers.location);
     }
 
     // undici's typings declare none of the handler methods, so `super.onResponseStart` does not
@@ -799,7 +799,8 @@ class GotlikeRedirectHandler extends RedirectHandler {
     if (
       self.location !== null &&
       (statusCode === 301 || statusCode === 302) &&
-      self.opts.body != null &&
+      self.opts.body !== null &&
+      self.opts.body !== undefined &&
       self.opts.method !== 'QUERY' &&
       !sameOrigin(String(requestOrigin), String(self.opts.origin))
     ) {
@@ -1284,7 +1285,13 @@ class IsolatedAbortHandler implements Dispatcher.DispatchHandler {
 
     // Every request dedupe can park came through `outer`, which is keyed on the same methods.
     group.addWaitingHandler = (parked) => {
-      const handler = parked as IsolatedAbortHandler;
+      // Always one of ours (see above); checked rather than asserted, since `#leader` is private and
+      // writing it on anything else would throw inside dedupe.
+      if (!(parked instanceof IsolatedAbortHandler)) {
+        return add.call(group, parked);
+      }
+
+      const handler = parked;
 
       // Counted before the call: dedupe starts the parked request inside it, and a caller that
       // aborts right there is counted back out through `#settle`.
@@ -1560,7 +1567,7 @@ function splitUserinfo(url: string): Userinfo | undefined {
     return undefined;
   }
 
-  const userinfo = url.slice(start, at).replace(urlWhitespace, '');
+  const userinfo = url.slice(start, at).replaceAll(urlWhitespace, '');
   const separator = userinfo.indexOf(':');
 
   return {
@@ -4533,6 +4540,7 @@ export type ClientBody<O> = O extends {responseType: 'json'}
  * client that could have been built with *any* options - so the default client and a bare
  * `createClient()` still read text on a quiet call, where a `Got`-typed value can't say.
  */
+// oxlint-disable-next-line typescript/no-generated-empty-object-type -- the empty type is the point: no client options known
 export type NoClientOptions = Record<never, never>;
 
 /** A whole `Response`, or the bare body when the *client* was built with `resolveBodyOnly`. */
@@ -6006,7 +6014,7 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
         // the formed options, so a `push` through `response.request.options.retry.statusCodes`
         // silently widened what an already-built client (and every client derived from it)
         // retried. Once per client.
-        methods: merged.retry.methods?.map((method) => normaliseMethod(method)) as typeof merged.retry.methods,
+        methods: merged.retry.methods?.map((method) => normaliseMethod(method)),
         statusCodes: merged.retry.statusCodes && [...merged.retry.statusCodes],
         errorCodes,
         // undici would default this to 5. got's default is 2, and silently tripling the
@@ -6593,6 +6601,9 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
        */
       try {
         for (const hook of this.beforeErrorHooks) {
+          // Every route here raises a `RequestError` subclass, but a previous hook may return any `Error`, as got's
+          // type also allows.
+          // oxlint-disable-next-line typescript/no-unsafe-class-instance-assignment
           const replacement: unknown = await hook(error as RequestError);
 
           // As in got 16, so a hook that forgot its `return` says so rather than doing nothing.
@@ -7327,7 +7338,7 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
       release();
     }
 
-    let response: Response<T> = new GotlikeResponse<T>(
+    const created = new GotlikeResponse<T>(
       responseBody as T,
       undiciResponse.headers,
       undiciResponse.statusCode,
@@ -7340,8 +7351,10 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
 
     // got's `isResponseOk`, so `ok` agrees with `throwHttpErrors`: a 304 and a 3xx this request was
     // not following are ok. Set here because the constructor knows nothing of the client.
-    response.ok = !isHttpError(undiciResponse.statusCode, this.followed(options, redirects));
-    (response as GotlikeResponse<T>).trailers = (undiciResponse as {trailers?: IncomingHttpHeaders}).trailers;
+    created.ok = !isHttpError(undiciResponse.statusCode, this.followed(options, redirects));
+    created.trailers = (undiciResponse as {trailers?: IncomingHttpHeaders}).trailers;
+
+    let response: Response<T> = created;
 
     // Runs before `throwHttpErrors` on purpose: got-style token refresh hooks need to see
     // the 401 that triggers them.
@@ -7470,9 +7483,7 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
     // Only the `call()` that made a hook's retry knows whether its redirect was declined, and it
     // said so on `ok`. Asked again without that, a declined 3xx became an `HTTPError` here.
     const followedHere =
-      effectiveOptions === options
-        ? this.followed(options, redirects)
-        : this.follows(effectiveOptions) && response.ok !== true;
+      effectiveOptions === options ? this.followed(options, redirects) : this.follows(effectiveOptions) && !response.ok;
 
     // A hook may have changed the status, or built the response itself. Not `=`, which throws on
     // a frozen one.
@@ -7544,7 +7555,10 @@ export class Gotlike<O extends ClientOptions = ClientOptions> {
       // by here a `FormData` has already been encoded to a stream and cannot reach this.
       undiciResponse = await undici.request(String(options.url), {
         ...dispatch,
-        body: options.body as UndiciRequestOptions['body'],
+        // A `FormData` has been encoded to a stream by here (above), so undici never sees the global class its
+        // own `FormData` type is not.
+        // oxlint-disable-next-line typescript/no-unsafe-class-instance-assignment
+        body: options.body,
       });
     } catch (error) {
       // Nothing left to bound - the request never got off the ground.
