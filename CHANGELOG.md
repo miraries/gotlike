@@ -4,6 +4,21 @@ All notable changes to this project are documented here. This project adheres to
 [semantic versioning](https://semver.org/spec/v2.0.0.html); while the major version is `0`, a
 minor bump is where breaking changes land.
 
+## 0.13.2 - 2026-12-07
+
+### Fixed
+
+- **`timeout.request` no longer aborts with a `DOMException`**, whose `code` is the legacy number 23. undici passes
+  the abort reason on as the request's error, including to its diagnostics channels, and OpenTelemetry's undici
+  instrumentation reports `error.code` ahead of `error.name` as `error.type`, so a timeout before the response head
+  was recorded as `23`. The reason is now an `Error` named `TimeoutError`, with the same message and no `code`, so
+  it is recorded as `TimeoutError`. It deliberately has no `ETIMEDOUT` code: undici's dns interceptor re-dispatches
+  an `ETIMEDOUT` failure to the other address family, which with `dnsCache` would have opened a second connection
+  per timeout. The error a caller gets is unchanged (`TimeoutError`, code `ETIMEDOUT`); its `cause` keeps its name
+  and message but is no longer a `DOMException`. A timeout after the response head is unaffected: undici reports
+  its own `AbortError` there, which the instrumentation records as a cancellation. A caller's own `signal` is passed
+  through as before.
+
 ## 0.13.1 - 2026-12-05
 
 ### Changed
