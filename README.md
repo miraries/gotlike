@@ -214,8 +214,10 @@ client is built; `ValidationError` carries no `options`; `HTTPError#response` is
 `null` header value are all accepted rather than refused; `response.request.options` omits a
 `username`/`password` the caller never set rather than reporting `''`; after a redirect,
 `HTTPError`'s message names the url requested rather than the last one; a stream's response head
-has no `requestUrl`; a `TimeoutError` with no response has no `timings`; an `AbortSignal.timeout()`
-firing is `ETIMEDOUT` where got passes the DOMException's numeric code; a `ReadError` keeps its
+has no `requestUrl`; a `TimeoutError` with no response has no `timings`; a `timeout.request`
+`TimeoutError`'s `cause` is the deadline's abort reason (named `TimeoutError` and worded as
+`AbortSignal.timeout()`'s, with no `code`), not got's own `TimeoutError` with the same code and
+message; an `AbortSignal.timeout()` firing is `ETIMEDOUT` where got passes the DOMException's numeric code; a `ReadError` keeps its
 cause's code (`Z_DATA_ERROR`) where got reports `ERR_READING_RESPONSE_STREAM`, and a body shorter
 than its `content-length` is `other side closed` where got says `Content-Length mismatch`; a TLS handshake failure keeps the TLS
 error's own code where got reports `EPROTO`; an `init` hook on a stream call is not shown got's
