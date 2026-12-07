@@ -3063,6 +3063,25 @@ function concatHooks<T>(base?: T[], added?: T[]): T[] | undefined {
 }
 
 /**
+ * What `timeout.request` aborts with: named `TimeoutError` and worded as the DOMException
+ * `AbortSignal.timeout()` reports, so `isTimeoutReason` and a caller checking `error.cause.name` see
+ * what they did before, but with **no `code` at all**.
+ *
+ * undici hands the abort reason on as the request's error, `undici:request:error` included, and an
+ * instrumentation reading `error.code` before `error.name` (OpenTelemetry's undici instrumentation does,
+ * for `error.type`) reported the DOMException's legacy numeric code, 23. It now reports the name.
+ *
+ * Not got's `ETIMEDOUT` either: undici's dns interceptor switches on `err.code`, and on `ETIMEDOUT`
+ * (with `dualStack`, its default) dispatches the request again to the other address family, without
+ * checking for an abort - a second connection and a second `request:create` per timed-out request.
+ * Nothing here reads the reason's code: every timeout path matches on the name and assigns `ETIMEDOUT`
+ * to the error the caller gets. A caller's own signal is passed through as it stands.
+ */
+class RequestTimeoutReason extends Error {
+  override name = 'TimeoutError';
+}
+
+/**
  * The signal a dispatch actually runs under.
  *
  * got's `timeout.request` caps the *whole* request. undici's `headersTimeout`/`bodyTimeout`
@@ -3137,9 +3156,8 @@ function requestSignal(
         return;
       }
 
-      // The same `TimeoutError` DOMException `AbortSignal.timeout` reports, message included,
-      // so `isTimeoutReason` and anything a caller matches on are unchanged.
-      controller.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+      // Named and worded as the DOMException `AbortSignal.timeout` reports, without its numeric code.
+      controller.abort(new RequestTimeoutReason('The operation was aborted due to timeout'));
       // As `AbortSignal.timeout` does: a pending deadline must not hold the process open.
     }, delay).unref();
 
