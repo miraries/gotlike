@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert';
+import diagnosticsChannel from 'node:diagnostics_channel';
 import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
@@ -4596,11 +4597,83 @@ test('timeout error preserves the underlying undici error as cause', async () =>
 
   assert.strictEqual(err.code, 'ETIMEDOUT');
   assert.strictEqual(err.cause instanceof Error, true);
-  // The deadline signal is what bounds `timeout.request`, and it reports itself as a
-  // `TimeoutError` DOMException.
+  // The deadline signal is what bounds `timeout.request`: named as `AbortSignal.timeout()`'s
+  // DOMException, without its legacy numeric code (or any code, see the dnsCache test below).
   assert.strictEqual((err.cause as Error).name, 'TimeoutError');
+  assert.strictEqual((err.cause as Error & {code?: unknown}).code, undefined);
   // Nothing was received, so there is no response to attach.
   assert.strictEqual(err.response, undefined);
+});
+
+test('timeout.request reaches undici diagnostics by name, without the numeric code 23', async () => {
+  // What instrumentation subscribed to undici sees (OpenTelemetry's undici instrumentation takes
+  // `error.code`, then `error.name`, for `error.type`).
+  const seen: unknown[] = [];
+  const onError = ({error}: {error: unknown}) => {
+    seen.push(error);
+  };
+  diagnosticsChannel.subscribe('undici:request:error', onError as (message: unknown) => void);
+
+  try {
+    await failure(client.get('http://localhost:3000/timeout', {timeout: {request: 100}}));
+  } finally {
+    diagnosticsChannel.unsubscribe('undici:request:error', onError as (message: unknown) => void);
+  }
+
+  assert.strictEqual(seen.length, 1);
+  assert.strictEqual((seen[0] as Error).name, 'TimeoutError');
+  assert.strictEqual((seen[0] as Error & {code?: unknown}).code, undefined);
+});
+
+test('timeout.request under a dual-stack dnsCache dispatches once', async () => {
+  // undici's dns interceptor re-dispatches to the other address family on an error coded ETIMEDOUT
+  // (or ECONNREFUSED), aborted or not: a deadline reason carrying that code cost a second connection.
+  const creates: string[] = [];
+  const onCreate = ({request}: {request: {origin: string}}) => {
+    creates.push(String(request.origin));
+  };
+  const connections: string[] = [];
+  const silent = http.createServer(() => {
+    // never answers
+  });
+  silent.on('connection', (socket) => {
+    connections.push(String(socket.remoteAddress));
+  });
+  silent.listen(0, '::');
+  await once(silent, 'listening');
+  const {port} = silent.address() as {port: number};
+  const extClient = new Gotlike({
+    dnsCache: {
+      dualStack: true,
+      lookup: (_origin, _options, callback) => {
+        // undici reads `ttl` as milliseconds: long enough to still be there for a second dispatch
+        callback(null, [
+          {address: '127.0.0.1', ttl: 60_000, family: 4},
+          {address: '::1', ttl: 60_000, family: 6},
+        ]);
+      },
+    },
+  });
+
+  diagnosticsChannel.subscribe('undici:request:create', onCreate as (message: unknown) => void);
+  // Out from under the shim imported above, which is the one place the cache is left out.
+  nock.restore();
+
+  try {
+    const err = await failure(extClient.get(`http://dual-stack.test:${port}/`, {timeout: {request: 100}}));
+
+    assert.strictEqual(err.code, 'ETIMEDOUT');
+    // what a second dispatch would have had time to do
+    await sleep(100);
+  } finally {
+    nock.activate();
+    diagnosticsChannel.unsubscribe('undici:request:create', onCreate as (message: unknown) => void);
+    silent.closeAllConnections();
+    silent.close();
+  }
+
+  assert.strictEqual(creates.length, 1, `expected one dispatch, saw ${creates.join(', ')}`);
+  assert.strictEqual(connections.length, 1, `expected one connection, saw ${connections.join(', ')}`);
 });
 
 test('connection error has no response and preserves the cause', async () => {

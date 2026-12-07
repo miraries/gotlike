@@ -352,7 +352,15 @@ raised is passed through as it stands, so parity is exact for the errno codes it
 undici's own where it describes the failure itself (`UND_ERR_SOCKET` for a body cut short, where got says
 `ECONNRESET`) — the README says so rather than pretending otherwise. `codeOf` requires a **string**: a
 `DOMException`'s `code` is a legacy number (23 for a timeout) that no caller matching on the documented codes
-wants, and those paths assign their own code anyway.
+wants, and those paths assign their own code anyway. gotlike's own `timeout.request` deadline doesn't abort with
+a DOMException for the same reason (`RequestTimeoutReason`): undici hands the reason to its diagnostics channels as
+the request's error, and OpenTelemetry's undici instrumentation reported the 23 as `error.type`. **The reason has no
+`code` at all, not even `ETIMEDOUT`**: undici's dns interceptor switches on `err.code` and, for `ETIMEDOUT` with
+`dualStack` on, dispatches the request again to the other address family without checking for an abort. The one
+thing a missing code changes: undici's default retry policy only refuses an error by code when it has one, so a
+reason without one is judged on method, status and attempts alone. Every normal path propagates it before that
+check (`controller.aborted`); only dedupe handing the leader's error to parked requests skips it, and that happens
+only if the isolation's `addWaitingHandler` counting has fallen back, which the pinned undici never does.
 
 **`isHttpError` takes whether the request was following redirects.** A 3xx is an error only when it was: reaching
 the caller then means undici gave up on a chain longer than `maxRedirections`, and that used to resolve as a
@@ -1518,8 +1526,8 @@ while the same request one status code away gave up at 406ms. Two things fix it,
   mispredict over the wire would mean testing undici's retry handler rather than this.
 
 undici's own timeout errors are still mapped, since they give the more specific message when they do fire first.
-The deadline reports itself as a `TimeoutError` DOMException, which lands on the same `TimeoutError`/`ETIMEDOUT`
-as everything else.
+The deadline aborts with a `TimeoutError` (`RequestTimeoutReason`, named like `AbortSignal.timeout()`'s DOMException
+but without its numeric code, see Errors), which lands on the same `TimeoutError`/`ETIMEDOUT` as everything else.
 
 **The deadline is an `AbortController` plus a cancellable timer, not `AbortSignal.timeout`.** An
 `AbortSignal.timeout` cannot be cancelled, so an abandoned one is retained until it fires: a request that finished
@@ -1535,9 +1543,9 @@ in 5ms under a 30s timeout held its signal for the remaining 29995ms. Measured a
   deadline, which is correct — that request is still in flight.
 
 The timer is `unref`'d, as `AbortSignal.timeout` is, so a pending deadline never holds the process open. It aborts
-with the same `TimeoutError` DOMException and the same message, so `isTimeoutReason` and anything a caller matches
-on are unchanged. `process.getActiveResourcesInfo()` cannot see an unref'd timer, so the tests patch the global
-`setTimeout`/`clearTimeout` and count; they assert a deadline was *armed* as well as released, so reverting to
+with a `TimeoutError` named and worded as `AbortSignal.timeout()`'s, so `isTimeoutReason` and a caller matching on
+the name see no difference. `process.getActiveResourcesInfo()` cannot see an unref'd timer, so the tests patch the
+global `setTimeout`/`clearTimeout` and count; they assert a deadline was *armed* as well as released, so reverting to
 `AbortSignal.timeout` — which arms no global timer at all — fails them rather than passing vacuously.
 
 **`AbortSignal.any` is the other half of that, and it leaked worse than the thing above.** A caller's own `signal`
