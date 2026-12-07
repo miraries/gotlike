@@ -19,6 +19,7 @@
   },
   "skip": {
     "error.ts › custom stack trace": "harness: replaces `Error.captureStackTrace`, which takes the runner's own error serialisation (and so the whole file) down with it",
+    "https.ts › https request with expired certificate": "harness: the test makes its expired certificate with `openssl x509 -days -1`, which the CI runner's OpenSSL refuses (the test fails before gotlike is involved) while others accept it; skipped so the outcome doesn't depend on the runner's OpenSSL",
     "promise.ts › emits request event as promise": "unsupported: events on the request promise (README Not implemented); skipped because the test throws before awaiting the `.json()` promise, whose rejection when the test server closes then crashes the file",
     "promise.ts › emits response event as promise": "unsupported: events on the request promise (README Not implemented); skipped because the test throws before awaiting the `.json()` promise, whose rejection when the test server closes then crashes the file",
     "redirects.ts › maxRedirects 0 rejects the first redirect without following it": "divergence: `maxRedirects` is fixed at 10 (README Chosen for speed); skipped because the request is refused and the test's failing `assert.ok` then blocks the file past any timeout",
